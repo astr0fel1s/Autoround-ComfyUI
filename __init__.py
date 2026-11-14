@@ -1,0 +1,39 @@
+import folder_paths
+import comfy.model_management
+from .loader import load_autoround_base_model
+from .patcher import AutoRoundModelPatcher
+
+
+class AutoRoundDiTLoader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "unet_name": (folder_paths.get_filename_list("diffusion_models"),),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load_unet"
+    CATEGORY = "loaders/AutoRound"
+
+    def load_unet(self, unet_name: str):
+        model_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        base_model = load_autoround_base_model(model_path, unet_name)
+        patcher = AutoRoundModelPatcher(
+            base_model,
+            load_device=comfy.model_management.get_torch_device(),
+            offload_device=comfy.model_management.unet_offload_device(),
+        )
+        return (patcher,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "AutoRoundDiTLoader": AutoRoundDiTLoader,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "AutoRoundDiTLoader": "AutoRound DiT Loader (W4A16 / W8A8)",
+}
+
+__all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
