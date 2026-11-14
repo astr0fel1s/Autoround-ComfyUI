@@ -57,10 +57,17 @@ def _build_w4a16_configs():
     return configs
 
 
+def _bucket_m(m: int) -> int:
+    for b in (16, 32, 64, 128, 256, 512, 1024):
+        if m <= b:
+            return b
+    return 4096
+
+
 def _prune_w4a16_configs(configs, named_args, **kwargs):
     values = {**named_args, **kwargs}
     group_size = values.get("GROUP_SIZE", 128)
-    m = values.get("M", 64)
+    m = values.get("M_BUCKET", values.get("M", 64))
 
     pruned = [
         c for c in configs
@@ -82,13 +89,13 @@ def _prune_w4a16_configs(configs, named_args, **kwargs):
 
 @triton.autotune(
     configs=_build_w4a16_configs(),
-    key=["M", "N", "K", "GROUP_SIZE"],
+    key=["M_BUCKET", "N", "K", "GROUP_SIZE"],
     prune_configs_by={"early_config_prune": _prune_w4a16_configs},
 )
 @triton.jit
 def _w4a16_gemm_kernel(
     a_ptr, qw_ptr, qz_ptr, scales_ptr, bias_ptr, c_ptr,
-    M, N, K,
+    M, N, K, M_BUCKET,
     stride_am, stride_ak, stride_qwk, stride_qwn,
     stride_qzg, stride_qzn, stride_sg, stride_sn,
     stride_cm, stride_cn,
@@ -272,7 +279,7 @@ class TritonW4A16Linear(torch.nn.Module):
         _w4a16_gemm_kernel[grid](
             x_2d, qw, qz, sc,
             bias if bias is not None else x_2d, out,
-            M, N, K,
+            M, N, K, _bucket_m(M),
             x_2d.stride(0), x_2d.stride(1), qw.stride(0), qw.stride(1),
             qz.stride(0), qz.stride(1), sc.stride(0), sc.stride(1),
             out.stride(0), out.stride(1),
