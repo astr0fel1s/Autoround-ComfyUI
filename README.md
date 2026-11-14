@@ -2,7 +2,9 @@
 
 A [ComfyUI](https://github.com/comfyanonymous/ComfyUI) custom-node extension for loading AutoRound-quantized diffusion transformer (DiT) models. It adds a **Load AutoRound DiT** node with W4A16 and W8A8 inference backends, plus support for applying standard LoRA patches to quantized layers.
 
-> This is a model loader, not a quantization tool: prepare or obtain a compatible quantized checkpoint separately.
+> Experimental project. This loader is not guaranteed to work with arbitrary models. Compatibility is currently focused on the following checkpoints/models: Anima by Circlestone Labs, MOSS Image by OpenMOSS-Team, and Krea2Turbo by Krea.
+>
+> If a model isn't explicitly listed here, it may fail to load or produce incorrect results.
 
 ## Features
 
