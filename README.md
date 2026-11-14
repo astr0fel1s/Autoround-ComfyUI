@@ -58,4 +58,4 @@ Compatibility depends on the checkpoint's architecture, key layout, quantization
 
 ## License
 
-No license file is currently included in this repository. Check with the repository maintainer before redistributing this project or its contents.
+This project is licensed under the [MIT License](LICENSE).
