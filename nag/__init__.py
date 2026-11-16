@@ -1,8 +1,10 @@
 from .anima import apply_anima_nag
+from .anima import apply_krea2_nag
 from .moss import apply_moss_nag
 
 _NAG_BACKENDS = (
     apply_anima_nag,
+    apply_krea2_nag,
     apply_moss_nag,
 )
 
@@ -19,7 +21,7 @@ class AutoRoundNAG:
                 "nag_scale": (
                     "FLOAT",
                     {
-                        "default": 2.5,
+                        "default": 3.5,
                         "min": 1.0,
                         "max": 20.0,
                         "step": 0.1,
@@ -39,7 +41,7 @@ class AutoRoundNAG:
                 "nag_alpha": (
                     "FLOAT",
                     {
-                        "default": 0.5,
+                        "default": 0.25,
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.05,

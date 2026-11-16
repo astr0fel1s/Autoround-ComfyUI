@@ -57,22 +57,22 @@ def apply_anima_nag(
 
         with torch.no_grad():
             ctx = neg_cond.to(device=device, dtype=dtype)
-            if getattr(dm, "use_llm_adapter", False) and hasattr(dm, "llm_adapter"):
-                t5_ids = neg_meta.get("t5xxl_ids", None)
-                t5_weights = neg_meta.get("t5xxl_weights", None)
+            t5_ids = neg_meta.get("t5xxl_ids", None)
+            t5_weights = neg_meta.get("t5xxl_weights", None)
+            if t5_ids is not None:
+                t5_ids = t5_ids.to(device=device)
+            if t5_weights is not None:
+                t5_weights = t5_weights.to(device=device, dtype=dtype)
+        
+            if hasattr(dm, "preprocess_text_embeds"):
+                ctx = dm.preprocess_text_embeds(ctx, t5_ids, t5xxl_weights=t5_weights)
+            elif getattr(dm, "use_llm_adapter", False) and hasattr(dm, "llm_adapter"):
                 src_mask = neg_meta.get("attention_mask", None)
-                if t5_ids is not None:
-                    t5_ids = t5_ids.to(device=device)
-                if t5_weights is not None:
-                    t5_weights = t5_weights.to(device=device)
                 if src_mask is not None:
                     src_mask = src_mask.to(device=device)
-                ctx = dm.llm_adapter(
-                    ctx,
-                    t5_ids,
-                    target_attention_mask=t5_weights,
-                    source_attention_mask=src_mask,
-                )
+                ctx = dm.llm_adapter(ctx, t5_ids, source_attention_mask=src_mask)
+                if t5_weights is not None:
+                    ctx = ctx * t5_weights
             state["neg_ctx_projected"] = ctx.to(device=device, dtype=dtype)
             state["kv_cache"].clear()
             return state["neg_ctx_projected"]

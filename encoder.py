@@ -226,7 +226,7 @@ class AutoRoundCLIPWrapper:
 
                 elif self.encoder_type == "moss_image":
                     formatted = raw_text if raw_text.startswith("<|im_start|>") else MOSS_TEMPLATE.format(raw_text.strip())
-                    encoded = tokenizer(formatted, return_tensors="pt", add_special_tokens=False)
+                    encoded = tokenizer(formatted, return_tensors="pt", add_special_tokens=False, truncation=True, max_length=4096,)
                     input_ids = encoded["input_ids"].to(exec_device)
                     attention_mask = encoded["attention_mask"].to(exec_device)
 
