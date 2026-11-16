@@ -2,6 +2,10 @@ import folder_paths
 import comfy.model_management
 from .loader import load_autoround_base_model
 from .patcher import AutoRoundModelPatcher
+from .nag import (
+    NODE_CLASS_MAPPINGS as NAG_NODE_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as NAG_NODE_DISPLAY_NAME_MAPPINGS,
+)
 
 
 class AutoRoundDiTLoader:
@@ -30,10 +34,12 @@ class AutoRoundDiTLoader:
 
 NODE_CLASS_MAPPINGS = {
     "AutoRoundDiTLoader": AutoRoundDiTLoader,
+    **NAG_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "AutoRoundDiTLoader": "AutoRound DiT Loader (W4A16 / W8A8)",
+    **NAG_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

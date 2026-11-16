@@ -1,0 +1,51 @@
+from .anima import apply_anima_nag
+from .moss import apply_moss_nag
+
+_NAG_BACKENDS = (
+    apply_anima_nag,
+    apply_moss_nag,
+)
+
+
+class AutoRoundNAG:
+    """Applica Normalized Attention Guidance (neg_txt-only) a CFG=1 su DiT supportati."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "nag_negative": ("CONDITIONING",),
+                "nag_scale": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 20.0, "step": 0.1}),
+                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.1}),
+                "nag_alpha": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "end_percent": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "apply"
+    CATEGORY = "loaders/AutoRound"
+
+    def apply(self, model, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent):
+        if nag_scale <= 1.0 or nag_alpha <= 0.0 or not nag_negative:
+            return (model,)
+
+        m = model.clone()
+        for backend_fn in _NAG_BACKENDS:
+            if backend_fn(m, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent):
+                return (m,)
+
+        dm_name = type(m.model.diffusion_model).__name__
+        print(f"[AutoRoundNAG] Architettura non ancora supportata ({dm_name}); bypassato.")
+        return (model,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "AutoRoundNAG": AutoRoundNAG,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "AutoRoundNAG": "AutoRound NAG (CFG=1 Negative)",
+}
