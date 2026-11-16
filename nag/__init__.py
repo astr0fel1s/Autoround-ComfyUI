@@ -1,5 +1,5 @@
 from .anima import apply_anima_nag
-from .anima import apply_krea2_nag
+from .krea2 import apply_krea2_nag
 from .moss import apply_moss_nag
 
 _NAG_BACKENDS = (

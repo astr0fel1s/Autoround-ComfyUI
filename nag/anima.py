@@ -57,11 +57,19 @@ def apply_anima_nag(
 
         with torch.no_grad():
             ctx = neg_cond.to(device=device, dtype=dtype)
+            if ctx.ndim == 2:
+                ctx = ctx.unsqueeze(0)
             t5_ids = neg_meta.get("t5xxl_ids", None)
             t5_weights = neg_meta.get("t5xxl_weights", None)
             if t5_ids is not None:
+                if t5_ids.ndim == 1:
+                    t5_ids = t5_ids.unsqueeze(0)
                 t5_ids = t5_ids.to(device=device)
             if t5_weights is not None:
+                if t5_weights.ndim == 1:
+                    t5_weights = t5_weights.unsqueeze(0).unsqueeze(-1)
+                elif t5_weights.ndim == 2:
+                    t5_weights = t5_weights.unsqueeze(-1)
                 t5_weights = t5_weights.to(device=device, dtype=dtype)
         
             if hasattr(dm, "preprocess_text_embeds"):
@@ -108,13 +116,17 @@ def apply_anima_nag(
         orig_forward = getattr(attn.forward, "_autoround_nag_orig", attn.forward)
 
         def _make_patched_forward(block_idx, mod, orig_fn):
-            def _patched_forward(x, context=None, mask=None, rope_emb=None, transformer_options=None):
+            def _patched_forward(x, context=None, mask=None, rope_emb=None, transformer_options=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
                 if not state["active"] or context is None or state["neg_ctx_projected"] is None:
-                    return orig_fn(x, context=context, mask=mask, rope_emb=rope_emb, transformer_options=transformer_options)
+                    return orig_fn(x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
+                mask = kwargs.get("mask", None)                
 
                 q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb)
+                q = q.transpose(1, 2)
+                k_pos = k_pos.transpose(1, 2)
+                v_pos = v_pos.transpose(1, 2)
 
                 cached = state["kv_cache"].get(block_idx)
                 if cached is None or cached[0].device != q.device or cached[0].dtype != q.dtype:
