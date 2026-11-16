@@ -28,7 +28,7 @@ def build_shape_proxy(sd: dict, bits: int = 4) -> dict:
 
 def load_autoround_base_model(model_path: str, model_name: str):
     sd = load_file(model_path, device="cpu")
-    for candidate in ("model.diffusion_model.", "net.", "model."):
+    for candidate in ("model.diffusion_model.", "diffusion_model.", "net.", "model."):
         if any(k.startswith(candidate) for k in sd):
             sd = comfy.utils.state_dict_prefix_replace(sd, {candidate: ""}, filter_keys=True)
             break
@@ -82,10 +82,16 @@ def load_autoround_base_model(model_path: str, model_name: str):
                     f"[AutoRoundDiTLoader] in_features={mod.in_features} non divisibile per num_groups={num_groups} su {name}"
                 )
 
+            group_size = mod.in_features // num_groups
+            if group_size < 32 or group_size % 32 != 0:
+                raise ValueError(
+                    f"[AutoRoundDiTLoader] group_size={group_size} non supportata su {name} (atteso multiplo di 32 >= 32)"
+                )
+
             qlinear = TritonW4A16Linear(
                 in_features=mod.in_features,
                 out_features=mod.out_features,
-                group_size=mod.in_features // num_groups,
+                group_size=group_size,
                 bias=has_bias,
             )
             setattr(parent, attr, AutoRoundLinear(qlinear))

@@ -16,11 +16,56 @@ class AutoRoundNAG:
             "required": {
                 "model": ("MODEL",),
                 "nag_negative": ("CONDITIONING",),
-                "nag_scale": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 20.0, "step": 0.1}),
-                "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.1}),
-                "nag_alpha": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "end_percent": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "nag_scale": (
+                    "FLOAT",
+                    {
+                        "default": 2.5,
+                        "min": 1.0,
+                        "max": 20.0,
+                        "step": 0.1,
+                        "tooltip": "Guidance extrapolate scale (1.0 disables NAG).",
+                    },
+                ),
+                "nag_tau": (
+                    "FLOAT",
+                    {
+                        "default": 2.5,
+                        "min": 1.0,
+                        "max": 10.0,
+                        "step": 0.1,
+                        "tooltip": "L1 norm clamping ratio relative to positive attention output.",
+                    },
+                ),
+                "nag_alpha": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Blend factor between clamped NAG output (1.0) and positive output (0.0).",
+                    },
+                ),
+                "start_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Sampling start percentage where NAG becomes active.",
+                    },
+                ),
+                "end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "Sampling end percentage where NAG stops.",
+                    },
+                ),
             }
         }
 
@@ -29,7 +74,7 @@ class AutoRoundNAG:
     CATEGORY = "loaders/AutoRound"
 
     def apply(self, model, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent):
-        if nag_scale <= 1.0 or nag_alpha <= 0.0 or not nag_negative:
+        if nag_scale <= 1.0 or nag_alpha <= 0.0 or start_percent >= end_percent or not nag_negative:
             return (model,)
 
         m = model.clone()

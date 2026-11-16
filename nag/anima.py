@@ -1,6 +1,7 @@
 import torch
 import comfy.patcher_extension
 from comfy.ldm.modules.attention import optimized_attention
+from .common import apply_nag_blend, extract_cur_sigma
 
 
 def is_anima_model(dm) -> bool:
@@ -16,19 +17,6 @@ def is_anima_model(dm) -> bool:
         and hasattr(ca, "k_norm")
         and hasattr(ca, "output_proj")
     )
-
-
-def _apply_nag_blend(z_pos: torch.Tensor, z_neg: torch.Tensor, scale: float, tau: float, alpha: float) -> torch.Tensor:
-    z_p = z_pos.float()
-    z_n = z_neg.float()
-    z_hat = z_p * scale - z_n * (scale - 1.0)
-
-    norm_p = torch.linalg.vector_norm(z_p, ord=1, dim=-1, keepdim=True).clamp(min=1e-6)
-    norm_h = torch.linalg.vector_norm(z_hat, ord=1, dim=-1, keepdim=True).clamp(min=1e-6)
-    clamp_factor = torch.minimum(torch.ones_like(norm_h), (tau * norm_p) / norm_h)
-    z_hat = z_hat * clamp_factor
-
-    return (alpha * z_hat + (1.0 - alpha) * z_p).to(z_pos.dtype)
 
 
 def apply_anima_nag(
@@ -57,11 +45,15 @@ def apply_anima_nag(
         "kv_cache": {},
     }
 
+    def _clear_cache(*_args):
+        state["active"] = False
+        state["neg_ctx_projected"] = None
+        state["kv_cache"].clear()
+
     def _prepare_neg_context(device, dtype):
-        if state["neg_ctx_projected"] is not None:
-            cached = state["neg_ctx_projected"]
-            if cached.device == device and cached.dtype == dtype:
-                return cached
+        cached = state["neg_ctx_projected"]
+        if cached is not None and cached.device == device and cached.dtype == dtype:
+            return cached
 
         with torch.no_grad():
             ctx = neg_cond.to(device=device, dtype=dtype)
@@ -86,25 +78,40 @@ def apply_anima_nag(
             return state["neg_ctx_projected"]
 
     def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
-        cur_sigma = float(t[0]) if hasattr(t, "__len__") else float(t)
-        is_in_range = (end_sigma <= cur_sigma <= start_sigma)
-        state["active"] = is_in_range
-        if is_in_range:
-            _prepare_neg_context(x.device, x.dtype)
+        cur_sigma = extract_cur_sigma(t)
+        state["active"] = (end_sigma <= cur_sigma <= start_sigma)
         try:
             return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
         finally:
             state["active"] = False
 
-    model_patcher.add_wrapper(comfy.patcher_extension.WrappersMP.APPLY_MODEL, _apply_model_wrapper)
+    def _diffusion_model_wrapper(executor, x, *args, **kwargs):
+        if state["active"]:
+            _prepare_neg_context(x.device, x.dtype)
+        return executor(x, *args, **kwargs)
+
+    model_patcher.add_wrapper_with_key(
+        comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
+    )
+    model_patcher.add_wrapper_with_key(
+        comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "autoround_nag", _diffusion_model_wrapper
+    )
+    model_patcher.add_callback_with_key(
+        comfy.patcher_extension.CallbacksMP.ON_CLEANUP, "autoround_nag", _clear_cache
+    )
+    model_patcher.add_callback_with_key(
+        comfy.patcher_extension.CallbacksMP.ON_DETACH, "autoround_nag", _clear_cache
+    )
 
     for idx, block in enumerate(dm.blocks):
         attn = block.cross_attn
-        orig_forward = attn.forward
+        orig_forward = getattr(attn.forward, "_autoround_nag_orig", attn.forward)
 
         def _make_patched_forward(block_idx, mod, orig_fn):
-            def _patched_forward(x, context=None, mask=None, rope_emb=None, transformer_options={}):
-                if not state["active"] or context is None:
+            def _patched_forward(x, context=None, mask=None, rope_emb=None, transformer_options=None):
+                if transformer_options is None:
+                    transformer_options = {}
+                if not state["active"] or context is None or state["neg_ctx_projected"] is None:
                     return orig_fn(x, context=context, mask=mask, rope_emb=rope_emb, transformer_options=transformer_options)
 
                 q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb)
@@ -122,8 +129,16 @@ def apply_anima_nag(
 
                 k_neg, v_neg = cached
                 if k_neg.shape[0] != q.shape[0]:
-                    k_neg = k_neg.expand(q.shape[0], -1, -1, -1)
-                    v_neg = v_neg.expand(q.shape[0], -1, -1, -1)
+                    if k_neg.shape[0] == 1:
+                        k_neg = k_neg.expand(q.shape[0], -1, -1, -1)
+                        v_neg = v_neg.expand(q.shape[0], -1, -1, -1)
+                    elif q.shape[0] % k_neg.shape[0] == 0:
+                        reps = q.shape[0] // k_neg.shape[0]
+                        k_neg = k_neg.repeat(reps, 1, 1, 1)
+                        v_neg = v_neg.repeat(reps, 1, 1, 1)
+                    else:
+                        k_neg = k_neg[:1].expand(q.shape[0], -1, -1, -1)
+                        v_neg = v_neg[:1].expand(q.shape[0], -1, -1, -1)
 
                 z_pos = optimized_attention(
                     q, k_pos, v_pos, mod.n_heads,
@@ -133,9 +148,10 @@ def apply_anima_nag(
                     q, k_neg, v_neg, mod.n_heads,
                     mask=None, skip_reshape=True, transformer_options=transformer_options,
                 )
-                z_nag = _apply_nag_blend(z_pos, z_neg, nag_scale, nag_tau, nag_alpha)
+                z_nag = apply_nag_blend(z_pos, z_neg, nag_scale, nag_tau, nag_alpha)
                 return mod.output_proj(z_nag)
 
+            _patched_forward._autoround_nag_orig = orig_fn
             return _patched_forward
 
         model_patcher.add_object_patch(

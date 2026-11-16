@@ -1,0 +1,282 @@
+import gc
+import json
+import os
+import torch
+import folder_paths
+import comfy.model_management
+from .backends import TritonW4A16Linear
+
+KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
+KREA2_TEMPLATE = (
+    "<|im_start|>system\n"
+    "Describe the image by detailing the color, shape, size, texture, quantity, "
+    "text, spatial relationships of the objects and background:<|im_end|>\n"
+    "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
+)
+MOSS_TEMPLATE = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+_MODEL_CACHE = {}
+
+
+def _patch_autoround_clip_linears(model) -> int:
+    swapped = 0
+    verified = False
+
+    for name, mod in list(model.named_modules()):
+        if getattr(mod, "bits", None) != 4:
+            continue
+        if not (hasattr(mod, "qweight") and hasattr(mod, "qzeros") and hasattr(mod, "scales")):
+            continue
+
+        in_features = getattr(mod, "infeatures", getattr(mod, "in_features", None))
+        out_features = getattr(mod, "outfeatures", getattr(mod, "out_features", None))
+        group_size = getattr(mod, "group_size", None)
+        if not (isinstance(in_features, int) and isinstance(out_features, int) and isinstance(group_size, int)):
+            continue
+        if in_features % 8 != 0 or out_features % 8 != 0 or group_size < 32 or group_size % 32 != 0 or in_features % group_size != 0:
+            continue
+
+        qw = mod.qweight
+        qz = mod.qzeros
+        sc = mod.scales
+        if not qw.is_cuda or qw.dtype != torch.int32 or qz.dtype != torch.int32:
+            continue
+        if tuple(qw.shape) != (in_features // 8, out_features):
+            continue
+        if tuple(qz.shape) != (in_features // group_size, out_features // 8):
+            continue
+        if tuple(sc.shape) != (in_features // group_size, out_features):
+            continue
+
+        g_idx = getattr(mod, "g_idx", None)
+        if g_idx is not None and g_idx.numel() > 1 and bool(torch.any(g_idx[1:] < g_idx[:-1])):
+            continue
+
+        mod_bias = getattr(mod, "bias", None)
+        qlinear = TritonW4A16Linear(
+            in_features=in_features,
+            out_features=out_features,
+            group_size=group_size,
+            bias=(mod_bias is not None),
+        )
+        qlinear.register_buffer("qweight", qw.detach())
+        qlinear.register_buffer("qzeros", qz.detach())
+        qlinear.register_buffer("scales", (sc if sc.dtype == torch.bfloat16 else sc.to(torch.bfloat16)).detach())
+        if mod_bias is not None:
+            qlinear.register_buffer(
+                "bias",
+                (mod_bias if mod_bias.dtype == torch.bfloat16 else mod_bias.to(torch.bfloat16)).detach(),
+            )
+
+        if not verified:
+            try:
+                with torch.inference_mode():
+                    probe = torch.randn((1, in_features), device=qw.device, dtype=torch.bfloat16) * 0.1
+                    y_ref = mod(probe).to(torch.float32)
+                    y_new = qlinear(probe).to(torch.float32)
+                    if torch.isnan(y_new).any():
+                        raise ValueError("NaN in TritonW4A16Linear probe")
+                    rel_err = (y_ref - y_new).abs().max() / (y_ref.abs().max() + 1e-5)
+                    if rel_err > 0.05:
+                        raise ValueError(f"rel_err={rel_err.item():.4f} > 0.05")
+                verified = True
+            except Exception as e:
+                print(f"[AutoRoundCLIP] Keeping default AutoRound backend (probe failed on {name}: {e})")
+                return 0
+
+        parent_name, attr = name.rsplit(".", 1) if "." in name else ("", name)
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, attr, qlinear)
+        swapped += 1
+
+    if swapped:
+        gc.collect()
+    return swapped
+
+
+def _find_autoround_folders():
+    folders = []
+    for base_dir in folder_paths.get_folder_paths("text_encoders"):
+        if not os.path.isdir(base_dir):
+            continue
+        seen_realpaths = set()
+        for root, dirs, files in os.walk(base_dir, followlinks=True):
+            real_root = os.path.realpath(root)
+            if real_root in seen_realpaths:
+                dirs[:] = []
+                continue
+            seen_realpaths.add(real_root)
+            if "config.json" in files:
+                folders.append(os.path.relpath(root, base_dir))
+                dirs[:] = []
+    return sorted(set(folders)) or ["None"]
+
+
+def _resolve_folder(rel_path):
+    for base_dir in folder_paths.get_folder_paths("text_encoders"):
+        candidate = os.path.join(base_dir, rel_path)
+        if os.path.isfile(os.path.join(candidate, "config.json")):
+            return candidate
+    raise FileNotFoundError(f"AutoRound text encoder folder not found: {rel_path}")
+
+
+def _get_or_load(folder_path):
+    if folder_path in _MODEL_CACHE:
+        return _MODEL_CACHE[folder_path]
+
+    # Offload any previously cached encoder before loading a new one
+    for cached_path, (cached_model, _, _) in _MODEL_CACHE.items():
+        if cached_path != folder_path:
+            cached_model.to("cpu")
+    comfy.model_management.soft_empty_cache()
+
+    import auto_round  # noqa: F401 - registers AutoRound quantization config
+    from transformers import AutoModel, AutoModelForImageTextToText, AutoTokenizer
+
+    with open(os.path.join(folder_path, "config.json"), "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    archs = cfg.get("architectures", [])
+    tokenizer = AutoTokenizer.from_pretrained(folder_path)
+    exec_device = comfy.model_management.get_torch_device()
+
+    load_cls = AutoModelForImageTextToText if "Qwen3VLForConditionalGeneration" in archs else AutoModel
+    model = load_cls.from_pretrained(
+        folder_path,
+        device_map={"": exec_device},
+        dtype=torch.bfloat16,
+    )
+
+    model.eval()
+    swapped = _patch_autoround_clip_linears(model)
+    if swapped:
+        print(f"[AutoRoundCLIP] Swapped {swapped} W4A16 layers to TritonW4A16Linear")
+
+    _MODEL_CACHE[folder_path] = (model, tokenizer, archs)
+    return model, tokenizer, archs
+
+
+class AutoRoundCLIPWrapper:
+    """Duck-typed ComfyUI CLIP wrapper compatible with standard CLIPTextEncode."""
+
+    def __init__(self, folder_path, encoder_type, offload_to_cpu=False):
+        self.folder_path = folder_path
+        self.encoder_type = encoder_type
+        self.offload_to_cpu = offload_to_cpu
+
+    def clone(self):
+        return AutoRoundCLIPWrapper(self.folder_path, self.encoder_type, self.offload_to_cpu)
+
+    def get_ram_usage(self):
+        return 0
+
+    def tokenize(self, text, return_word_ids=False, **kwargs):
+        return {"raw_text": text}
+
+    def encode_from_tokens_scheduled(self, tokens, unprojected=False, add_dict=None, show_pbar=True):
+        cond, pooled = self.encode_from_tokens(tokens, return_pooled=True)
+        meta = {"pooled_output": pooled}
+        if add_dict:
+            meta.update(add_dict)
+        return [[cond, meta]]
+
+    def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
+        raw_text = tokens["raw_text"] if isinstance(tokens, dict) else str(tokens)
+        model, tokenizer, _ = _get_or_load(self.folder_path)
+        exec_device = comfy.model_management.get_torch_device()
+
+        first_param = next(model.parameters(), None)
+        if first_param is not None and first_param.device != exec_device:
+            model.to(exec_device)
+
+        try:
+            with torch.inference_mode():
+                if self.encoder_type == "krea2":
+                    formatted = raw_text if raw_text.startswith("<|im_start|>") else KREA2_TEMPLATE.format(raw_text)
+                    encoded = tokenizer(formatted, return_tensors="pt", add_special_tokens=False)
+                    input_ids = encoded["input_ids"].to(exec_device)
+                    attention_mask = encoded["attention_mask"].to(exec_device)
+
+                    backbone = getattr(model, "model", model)
+                    lang_model = getattr(backbone, "language_model", backbone)
+
+                    outputs = lang_model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        output_hidden_states=True,
+                        use_cache=False,
+                    )
+
+                    tapped = torch.stack([outputs.hidden_states[k] for k in KREA2_TAP_LAYERS], dim=1)
+
+                    id_list = input_ids[0].tolist()
+                    template_end = 0
+                    count_im_start = 0
+                    for i, tok_id in enumerate(id_list):
+                        if tok_id == 151644 and count_im_start < 2:
+                            template_end = i
+                            count_im_start += 1
+                    if tapped.shape[2] > (template_end + 3):
+                        if id_list[template_end + 1] == 872 and id_list[template_end + 2] == 198:
+                            template_end += 3
+
+                    tapped = tapped[:, :, template_end:, :]
+                    b, n, seq, h = tapped.shape
+                    cond = tapped.permute(0, 2, 1, 3).reshape(b, seq, n * h)
+
+                elif self.encoder_type == "moss_image":
+                    formatted = raw_text if raw_text.startswith("<|im_start|>") else MOSS_TEMPLATE.format(raw_text.strip())
+                    encoded = tokenizer(formatted, return_tensors="pt", add_special_tokens=False)
+                    input_ids = encoded["input_ids"].to(exec_device)
+                    attention_mask = encoded["attention_mask"].to(exec_device)
+
+                    outputs = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    )
+                    cond = outputs.last_hidden_state
+
+                else:
+                    raise ValueError(f"Unsupported encoder_type: {self.encoder_type}")
+
+                cond = cond.to(device=comfy.model_management.intermediate_device(), dtype=torch.bfloat16)
+        finally:
+            if self.offload_to_cpu:
+                model.to("cpu")
+                comfy.model_management.soft_empty_cache()
+
+        if return_dict:
+            return {"cond": cond, "pooled_output": None}
+        if return_pooled:
+            return cond, None
+        return cond
+
+
+class AutoRoundCLIPLoader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model_folder": (_find_autoround_folders(),),
+                "type": (["krea2", "moss_image"],),
+                "offload_to_cpu": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "load_clip"
+    CATEGORY = "loaders/AutoRound"
+
+    def load_clip(self, model_folder, type, offload_to_cpu=False):
+        full_path = _resolve_folder(model_folder)
+        return (AutoRoundCLIPWrapper(full_path, type, offload_to_cpu),)
+
+
+NODE_CLASS_MAPPINGS = {
+    "AutoRoundCLIPLoader": AutoRoundCLIPLoader,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "AutoRoundCLIPLoader": "Load AutoRound CLIP (Krea2 / MOSS)",
+}

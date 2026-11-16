@@ -245,12 +245,19 @@ class TritonW4A16Linear(torch.nn.Module):
 
         dev = x_2d.device
 
+        M, K = x_2d.shape
+        N = self.out_features
+        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        if M == 0:
+            return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)        
+
+        headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
         if self.qweight.device != dev:
             needed_bytes = (
                 self.qweight.numel() * self.qweight.element_size()
                 + self.qzeros.numel() * self.qzeros.element_size()
                 + self.scales.numel() * self.scales.element_size()
-                + 512 * 1024 * 1024
+                + headroom
             )
             if comfy.model_management.get_free_memory(dev) > needed_bytes:
                 self.to(dev)

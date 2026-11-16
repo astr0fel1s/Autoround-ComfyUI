@@ -129,11 +129,12 @@ class HipW8A8Linear(torch.nn.Module):
 
         dev = x_2d.device
 
+        headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
         if self.weight.device != dev:
             needed_bytes = (
                 self.weight.numel() * self.weight.element_size()
                 + self.weight_scale.numel() * self.weight_scale.element_size()
-                + 512 * 1024 * 1024
+                + headroom
             )
             if comfy.model_management.get_free_memory(dev) > needed_bytes:
                 self.to(dev)
@@ -148,6 +149,8 @@ class HipW8A8Linear(torch.nn.Module):
         M, K = x_2d.shape
         N = self.out_features
         out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        if M == 0:
+            return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
         M_pad = 32 if M <= 16 else M
         shape_key = (M_pad, N, K)
 

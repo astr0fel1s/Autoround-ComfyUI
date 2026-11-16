@@ -77,10 +77,14 @@ class AutoRoundLinear(torch.nn.Module):
             if strength == 0:
                 continue
             scale = (alpha / lora_down.shape[0]) * strength
-            w = w + (lora_up.to(w.dtype) @ lora_down.to(w.dtype)) * scale
+            w = w + (lora_up.to(device=w.device, dtype=w.dtype) @ lora_down.to(device=w.device, dtype=w.dtype)) * scale
         for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
-            w2_full = w2 if w2 is not None else (w2_a.to(w.dtype) @ w2_b.to(w.dtype))
-            w = w + torch.kron(w1.to(w.dtype), w2_full.to(w.dtype)) * scale
+            w2_full = (
+                w2.to(device=w.device, dtype=w.dtype)
+                if w2 is not None
+                else (w2_a.to(device=w.device, dtype=w.dtype) @ w2_b.to(device=w.device, dtype=w.dtype))
+            )
+            w = w + torch.kron(w1.to(device=w.device, dtype=w.dtype), w2_full) * scale
         if self._dora_scale is not None:
             w = w * self._dora_scale.to(device=w.device, dtype=w.dtype).view(-1, 1)
         return w
@@ -127,7 +131,7 @@ class AutoRoundLinear(torch.nn.Module):
         for lora_up, lora_down, alpha, strength in self.patches:
             if strength == 0:
                 continue
-            scale = (alpha / lora_down.shape[0]) * strength
+            scale = (float(alpha) / lora_down.shape[0]) * float(strength)
             downs.append(lora_down.to(torch.bfloat16))
             ups.append(lora_up.to(torch.bfloat16) * scale)
 
@@ -255,7 +259,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                 load_weights=load_weights,
                 force_patch_weights=force_patch_weights,
             )
-            if target_dev is not None and lowvram_model_memory == 0:
+            if load_weights and target_dev is not None and lowvram_model_memory == 0:
                 self.model.to(target_dev)
             self._apply_autoround_loras(saved_patches, target_dev)
             return res
@@ -321,7 +325,14 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                 down = (mid_2d.to(torch.float32) @ down.reshape(down.shape[0], -1).to(torch.float32)).to(down.dtype)
             else:
                 return None
-        return up, down, alpha, dora_scale
+        if up.ndim == 4 and up.shape[2:] == (1, 1):
+            up = up.squeeze(-1).squeeze(-1)
+        if down.ndim == 4 and down.shape[2:] == (1, 1):
+            down = down.squeeze(-1).squeeze(-1)
+        if up.ndim != 2 or down.ndim != 2:
+            return None
+        alpha_val = float(alpha) if alpha is not None else None
+        return up, down, alpha_val, dora_scale
 
     def _try_extract_lokr(self, patch_data, in_features: int, out_features: int):
         if getattr(patch_data, "name", None) != "lokr":
@@ -332,24 +343,38 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         w1, w2, alpha, w1_a, w1_b, w2_a, w2_b, t2, dora_scale = w[:9]
         if t2 is not None or dora_scale is not None:
             return None
-        w1_eff = w1 if w1 is not None else (w1_a.to(torch.float32) @ w1_b.to(torch.float32))
+        if w1 is not None:
+            w1_eff = w1
+        elif w1_a is not None and w1_b is not None:
+            w1_eff = w1_a.to(torch.float32) @ w1_b.to(torch.float32)
+        else:
+            return None
         if w1_eff.ndim != 2:
             return None
         p1, q1 = w1_eff.shape
-        if out_features % p1 != 0 or in_features % q1 != 0:
+        if p1 <= 0 or q1 <= 0 or out_features % p1 != 0 or in_features % q1 != 0:
             return None
+        p2, q2 = out_features // p1, in_features // q1
 
         if w2 is not None:
-            if w2.ndim != 2:
+            if w2.ndim != 2 or tuple(w2.shape) != (p2, q2):
                 return None
             w2_eff, w2_a_eff, w2_b_eff = w2, None, None
         elif w2_a is not None and w2_b is not None:
+            if (
+                w2_a.ndim != 2
+                or w2_b.ndim != 2
+                or w2_a.shape[0] != p2
+                or w2_b.shape[1] != q2
+                or w2_a.shape[1] != w2_b.shape[0]
+            ):
+                return None
             w2_eff, w2_a_eff, w2_b_eff = None, w2_a, w2_b
         else:
             return None
 
         rank = w1_b.shape[0] if w1_b is not None else (w2_b.shape[0] if w2_b is not None else None)
-        alpha_scale = (alpha / rank) if (alpha is not None and alpha != 0 and rank) else 1.0
+        alpha_scale = float(alpha / rank) if (alpha is not None and float(alpha) != 0.0 and rank) else 1.0
         return w1_eff, w2_eff, w2_a_eff, w2_b_eff, alpha_scale
 
     def _apply_autoround_loras(self, patches_dict, device):
@@ -363,7 +388,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
 
             for patch_entry in patch_list:
                 strength_patch, patch_data, strength_model, offset, function = patch_entry
-                strength = strength_patch * strength_model
+                strength = float(strength_patch * strength_model)
                 if strength == 0:
                     continue
 
@@ -371,7 +396,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                     lora_parts = self._try_extract_lora(patch_data)
                     if lora_parts is not None:
                         up, down, alpha, dora_scale = lora_parts
-                        alpha = alpha if alpha is not None else down.shape[0]
+                        alpha = alpha if alpha is not None else float(down.shape[0])
                         if offset is not None and dora_scale is None and ar_mod is not None:
                             _, start, length = offset
                             if up.shape[0] == length and start + length <= ar_mod.out_features:
@@ -379,7 +404,15 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                                 up_padded[start:start + length].copy_(up.to(device))
                                 ar_mod.patches.append((up_padded, down.to(device), alpha, strength))
                                 continue
-                        elif offset is None and (dora_scale is None or (ar_mod is not None and len(ar_mod.dora_scales) == 0 and not ar_mod.dense_patches)):
+                        elif offset is None and (
+                            dora_scale is None
+                            or (
+                                ar_mod is not None
+                                and len(ar_mod.dora_scales) == 0
+                                and not ar_mod.dense_patches
+                                and not ar_mod.lokr_patches
+                            )
+                        ):
                             up_dev, down_dev = up.to(device), down.to(device)
                             if ar_mod is not None:
                                 ar_mod.patches.append((up_dev, down_dev, alpha, strength))

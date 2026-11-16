@@ -7,6 +7,7 @@ from comfy.ldm.moss_image.model import (
     residual,
     rope_split_half,
 )
+from .common import apply_nag_blend, extract_cur_sigma
 
 
 def is_moss_model(dm) -> bool:
@@ -22,19 +23,6 @@ def is_moss_model(dm) -> bool:
         and hasattr(b0, "q_norm")
         and hasattr(b0, "k_norm")
     )
-
-
-def _apply_nag_blend(z_pos: torch.Tensor, z_neg: torch.Tensor, scale: float, tau: float, alpha: float) -> torch.Tensor:
-    z_p = z_pos.float()
-    z_n = z_neg.float()
-    z_hat = z_p * scale - z_n * (scale - 1.0)
-
-    norm_p = torch.linalg.vector_norm(z_p, ord=1, dim=-1, keepdim=True).clamp(min=1e-6)
-    norm_h = torch.linalg.vector_norm(z_hat, ord=1, dim=-1, keepdim=True).clamp(min=1e-6)
-    clamp_factor = torch.minimum(torch.ones_like(norm_h), (tau * norm_p) / norm_h)
-    z_hat = z_hat * clamp_factor
-
-    return (alpha * z_hat + (1.0 - alpha) * z_p).to(z_pos.dtype)
 
 
 def apply_moss_nag(
@@ -54,6 +42,7 @@ def apply_moss_nag(
     ms = model_patcher.get_model_object("model_sampling")
     start_sigma = float(ms.percent_to_sigma(start_percent))
     end_sigma = float(ms.percent_to_sigma(end_percent))
+    patch_size = getattr(dm, "patch_size", 1)
 
     state = {
         "active": False,
@@ -64,24 +53,36 @@ def apply_moss_nag(
         "cache_key": None,
     }
 
+    def _clear_cache(*_args):
+        state["active"] = False
+        state["txt_neg"] = None
+        state["pe_neg"] = None
+        state["cache_key"] = None
+
     def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
-        cur_sigma = float(t[0]) if hasattr(t, "__len__") else float(t)
+        cur_sigma = extract_cur_sigma(t)
         state["active"] = (end_sigma <= cur_sigma <= start_sigma)
         try:
             return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
         finally:
             state["active"] = False
 
-    def _diffusion_model_wrapper(executor, x, timestep, context, transformer_options={}, **kwargs):
+    def _diffusion_model_wrapper(executor, x, timestep, context, transformer_options=None, **kwargs):
+        if transformer_options is None:
+            transformer_options = {}
         if state["active"]:
             _, _, H, W = x.shape
             pos_txt_len = context.shape[1]
             refs = kwargs.get("ref_latents", [])
             ref_kv = kwargs.get("ref_kv", None)
             ref_method = kwargs.get("ref_latents_method", None)
-            f_offset = -pos_txt_len if (len(refs) > 0 or ref_kv is not None) and ref_method != "index_timestep_zero_text_start" else 0
+            f_offset = (
+                -pos_txt_len
+                if (len(refs) > 0 or ref_kv is not None) and ref_method != "index_timestep_zero_text_start"
+                else 0
+            )
 
-            state["img_len"] = H * W
+            state["img_len"] = (H // patch_size) * (W // patch_size)
             state["pos_txt_len"] = pos_txt_len
 
             neg_len = neg_cond.shape[1]
@@ -101,14 +102,26 @@ def apply_moss_nag(
 
         return executor(x, timestep, context, transformer_options, **kwargs)
 
-    model_patcher.add_wrapper(comfy.patcher_extension.WrappersMP.APPLY_MODEL, _apply_model_wrapper)
-    model_patcher.add_wrapper(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, _diffusion_model_wrapper)
+    model_patcher.add_wrapper_with_key(
+        comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
+    )
+    model_patcher.add_wrapper_with_key(
+        comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "autoround_nag", _diffusion_model_wrapper
+    )
+    model_patcher.add_callback_with_key(
+        comfy.patcher_extension.CallbacksMP.ON_CLEANUP, "autoround_nag", _clear_cache
+    )
+    model_patcher.add_callback_with_key(
+        comfy.patcher_extension.CallbacksMP.ON_DETACH, "autoround_nag", _clear_cache
+    )
 
     for idx, block in enumerate(dm.layers):
-        orig_forward = block.forward
+        orig_forward = getattr(block.forward, "_autoround_nag_orig", block.forward)
 
         def _make_patched_block(blk, orig_fn):
-            def _patched_block(x, mod, pe, transformer_options={}, ref=None, ref_kv=None, kv_out=None, mask=None):
+            def _patched_block(x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+                if transformer_options is None:
+                    transformer_options = {}
                 if not state["active"] or kv_out is not None or state["txt_neg"] is None:
                     return orig_fn(x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask)
 
@@ -150,7 +163,13 @@ def apply_moss_nag(
                 # 2. Negative text-only path (solo per i token immagine q_roped[:, :img_len])
                 txt_neg = state["txt_neg"]
                 if txt_neg.shape[0] != B:
-                    txt_neg = txt_neg.expand(B, -1, -1)
+                    if txt_neg.shape[0] == 1:
+                        txt_neg = txt_neg.expand(B, -1, -1)
+                    elif B % txt_neg.shape[0] == 0:
+                        txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
+                    else:
+                        txt_neg = txt_neg[:1].expand(B, -1, -1)
+
                 y_neg = modulated_rms_norm(txt_neg, blk.norm1, mod[1], mod[0])
                 if blk.fused_qkv:
                     _, k_neg, v_neg = blk.proj["qkv"](y_neg).chunk(3, dim=-1)
@@ -188,7 +207,7 @@ def apply_moss_nag(
                 del q_roped, k_roped, k_pos, v_pos, v, k_neg, v_neg, k_neg_full, v_neg_full
 
                 # Applica il blend NAG solo ai token immagine
-                img_nag = _apply_nag_blend(z_pos[:, :img_len], z_neg_img, nag_scale, nag_tau, nag_alpha)
+                img_nag = apply_nag_blend(z_pos[:, :img_len], z_neg_img, nag_scale, nag_tau, nag_alpha)
                 out = torch.cat((img_nag, z_pos[:, img_len:]), dim=1)
                 del z_pos, z_neg_img, img_nag
 
@@ -198,6 +217,7 @@ def apply_moss_nag(
                 y = blk.proj["ffn_up_gate"](y)
                 return residual(x, comfy.ops.linear_input_act(blk.proj["ffn_down"], y, "situ"), mod, 5, ref)
 
+            _patched_block._autoround_nag_orig = orig_fn
             return _patched_block
 
         model_patcher.add_object_patch(
