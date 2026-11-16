@@ -251,8 +251,8 @@ class TritonW4A16Linear(torch.nn.Module):
         if M == 0:
             return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)        
 
-        headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
         if self.qweight.device != dev:
+            headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
             needed_bytes = (
                 self.qweight.numel() * self.qweight.element_size()
                 + self.qzeros.numel() * self.qzeros.element_size()
@@ -269,10 +269,6 @@ class TritonW4A16Linear(torch.nn.Module):
                 bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
         else:
             qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
-
-        M, K = x_2d.shape
-        N = self.out_features
-        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
 
         if x_2d.is_cuda and M >= 1024 and (K * N) <= 30_000_000 and (K % 8 == 0):
             w_kn = self._dequant_kn(qw, qz, sc)

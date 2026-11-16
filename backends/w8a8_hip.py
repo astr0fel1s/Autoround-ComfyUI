@@ -129,8 +129,8 @@ class HipW8A8Linear(torch.nn.Module):
 
         dev = x_2d.device
 
-        headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
         if self.weight.device != dev:
+            headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
             needed_bytes = (
                 self.weight.numel() * self.weight.element_size()
                 + self.weight_scale.numel() * self.weight_scale.element_size()
