@@ -1,0 +1,197 @@
+import types
+import torch
+import torch.nn.functional as F
+import comfy.ops
+
+
+def _patch_seedvr2_vae_module(fsm) -> int:
+    from comfy.ldm.seedvr.vae import (
+        Downsample3D,
+        InflatedCausalConv3d,
+        MemoryState,
+        Upsample3D,
+    )
+
+    if getattr(fsm, "_seedvr2d_hooked", False):
+        return 0
+
+    patched = 0
+
+    for mod in fsm.modules():
+        if isinstance(mod, InflatedCausalConv3d):
+            orig_forward = mod.forward
+
+            def _conv2d_forward(
+                self,
+                input,
+                memory_state: MemoryState = MemoryState.UNSET,
+                memory_cache=None,
+                _orig=orig_forward,
+            ):
+                if (
+                    getattr(fsm, "_seedvr2d_enabled", True)
+                    and memory_state == MemoryState.DISABLED
+                    and torch.is_tensor(input)
+                    and input.ndim == 5
+                    and input.size(2) == 1
+                    and self.padding_mode == "zeros"
+                    and self.dilation[0] == 1
+                    and self.kernel_size[0] == (self.temporal_padding * 2 + 1)
+                ):
+                    if memory_cache is not None:
+                        memory_cache.pop(self, None)
+                    x_2d = input.squeeze(2)
+                    weight, bias, offload_stream = comfy.ops.cast_bias_weight(self, x_2d, offloadable=True)
+                    try:
+                        w_2d = weight.sum(dim=2) if weight.size(2) > 1 else weight.squeeze(2)
+                        if x_2d.is_contiguous(memory_format=torch.channels_last):
+                            w_2d = w_2d.contiguous(memory_format=torch.channels_last)
+                        out = F.conv2d(
+                            x_2d,
+                            w_2d,
+                            bias,
+                            stride=self.stride[1:],
+                            padding=self.padding[1:],
+                            dilation=self.dilation[1:],
+                            groups=self.groups,
+                        )
+                        return out.unsqueeze(2)
+                    finally:
+                        comfy.ops.uncast_bias_weight(self, weight, bias, offload_stream)
+                return _orig(input, memory_state, memory_cache)
+
+            mod.forward = types.MethodType(_conv2d_forward, mod)
+
+            if hasattr(mod, "fused_norm_conv"):
+                orig_fused = mod.fused_norm_conv
+
+                def _fused_skip(
+                    self,
+                    source,
+                    norm,
+                    memory_state,
+                    memory_cache,
+                    residual=None,
+                    _orig=orig_fused,
+                ):
+                    if (
+                        getattr(fsm, "_seedvr2d_enabled", True)
+                        and memory_state == MemoryState.DISABLED
+                        and source
+                        and source[0].ndim == 5
+                        and source[0].size(2) == 1
+                    ):
+                        return None
+                    return _orig(source, norm, memory_state, memory_cache, residual=residual)
+
+                mod.fused_norm_conv = types.MethodType(_fused_skip, mod)
+
+            patched += 1
+
+        elif isinstance(mod, Upsample3D):
+            orig_run = mod.run
+
+            def _upsample_2d_run(self, source, memory_state, memory_cache, _orig=orig_run):
+                if (
+                    getattr(fsm, "_seedvr2d_enabled", True)
+                    and memory_state == MemoryState.DISABLED
+                    and source
+                    and source[0].ndim == 5
+                    and source[0].size(2) == 1
+                ):
+                    x = source.pop()
+                    b, c, _, h, w = x.shape
+                    sr, tr = self.spatial_ratio, self.temporal_ratio
+                    x_2d = x.squeeze(2)
+                    del x
+
+                    weight, bias, offload_stream = comfy.ops.cast_bias_weight(
+                        self.upscale_conv, x_2d, offloadable=True
+                    )
+                    try:
+                        w_t0 = (
+                            weight.reshape(sr, sr, tr, c, -1)[:, :, 0, :, :]
+                            .reshape(sr * sr * c, -1, 1, 1)
+                        )
+                        b_t0 = None if bias is None else bias.reshape(sr, sr, tr, c)[:, :, 0, :].reshape(-1)
+                        if x_2d.is_contiguous(memory_format=torch.channels_last):
+                            w_t0 = w_t0.contiguous(memory_format=torch.channels_last)
+                        y = F.conv2d(x_2d, w_t0, b_t0)
+                    finally:
+                        comfy.ops.uncast_bias_weight(self.upscale_conv, weight, bias, offload_stream)
+                    del x_2d
+
+                    hidden_states = (
+                        y.reshape(b, sr, sr, c, h, w)
+                        .permute(0, 3, 4, 1, 5, 2)
+                        .reshape(b, c, 1, h * sr, w * sr)
+                    )
+                    del y
+                    return self.conv(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                return _orig(source, memory_state, memory_cache)
+
+            mod.run = types.MethodType(_upsample_2d_run, mod)
+            patched += 1
+
+        elif isinstance(mod, Downsample3D):
+            orig_run = mod.run
+
+            def _downsample_2d_run(self, source, memory_state, memory_cache, _orig=orig_run):
+                if (
+                    getattr(fsm, "_seedvr2d_enabled", True)
+                    and memory_state == MemoryState.DISABLED
+                    and source
+                    and source[0].ndim == 5
+                    and source[0].size(2) == 1
+                ):
+                    hidden_states = F.pad(source.pop(), (0, 1, 0, 1), mode="constant", value=0)
+                    return self.conv(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                return _orig(source, memory_state, memory_cache)
+
+            mod.run = types.MethodType(_downsample_2d_run, mod)
+            patched += 1
+
+    fsm._seedvr2d_hooked = True
+    return patched
+
+
+class SeedVR2DVAE:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+                "enabled": ("BOOLEAN", {"default": True}),
+            }
+        }
+
+    RETURN_TYPES = ("VAE",)
+    FUNCTION = "patch_vae"
+    CATEGORY = "loaders/AutoRound"
+
+    def patch_vae(self, vae, enabled: bool = True):
+        try:
+            from comfy.ldm.seedvr.vae import VideoAutoencoderKLWrapper
+        except ImportError:
+            print("[SeedVR2DVAE] comfy.ldm.seedvr.vae not found; bypassing.")
+            return (vae,)
+
+        fsm = getattr(vae, "first_stage_model", None)
+        if not isinstance(fsm, VideoAutoencoderKLWrapper):
+            print(f"[SeedVR2DVAE] Not a SeedVR2 VAE ({type(fsm).__name__}); bypassing.")
+            return (vae,)
+
+        fsm._seedvr2d_enabled = bool(enabled)
+        count = _patch_seedvr2_vae_module(fsm)
+        if count:
+            print(f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path (T=1)")
+        return (vae,)
+
+
+NODE_CLASS_MAPPINGS = {
+    "SeedVR2DVAE": SeedVR2DVAE,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "SeedVR2DVAE": "SeedVR2D VAE (2D Still-Image Fast Path)",
+}

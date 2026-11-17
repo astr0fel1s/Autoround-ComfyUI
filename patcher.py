@@ -49,7 +49,7 @@ def _apply_comfy_patch_to_weight(w_fp32: torch.Tensor, patch_entry, key: str) ->
 
 
 class AutoRoundLinear(torch.nn.Module):
-    """Wrapper per layer quantizzati AutoRound (W4A16/W8A8) con supporto LoRA / LoCon / DoRA / LoKr / LyCORIS."""
+    """Wrapper per layer quantizzati AutoRound (W4A16/W8A8) con supporto LoRA / LoCon / DoRA / LoKr / LoHa / LyCORIS."""
 
     def __init__(self, qlinear: torch.nn.Module):
         super().__init__()
@@ -76,7 +76,7 @@ class AutoRoundLinear(torch.nn.Module):
         for lora_up, lora_down, alpha, strength in self.patches:
             if strength == 0:
                 continue
-            scale = (alpha / lora_down.shape[0]) * strength
+            scale = (float(alpha) / lora_down.shape[0]) * float(strength)
             w = w + (lora_up.to(device=w.device, dtype=w.dtype) @ lora_down.to(device=w.device, dtype=w.dtype)) * scale
         for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
             w2_full = (
@@ -142,7 +142,7 @@ class AutoRoundLinear(torch.nn.Module):
             up_cat = torch.cat(ups, dim=1)
             self._merged_lora = (down_cat.t().contiguous(), up_cat.t().contiguous())
 
-        if len(self.dora_scales) == 1 and not self.lokr_patches:
+        if len(self.dora_scales) == 1:
             dora_sc = self.dora_scales[0]
             ref_dev = device or (
                 self._merged_lora[0].device if self._merged_lora
@@ -152,6 +152,13 @@ class AutoRoundLinear(torch.nn.Module):
             if self._merged_lora is not None:
                 down_t, up_t = self._merged_lora
                 w_tot = w_tot + (up_t.t().to(ref_dev, torch.float32) @ down_t.t().to(ref_dev, torch.float32))
+            for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
+                w2_full = (
+                    w2.to(ref_dev, torch.float32)
+                    if w2 is not None
+                    else (w2_a.to(ref_dev, torch.float32) @ w2_b.to(ref_dev, torch.float32))
+                )
+                w_tot = w_tot + torch.kron(w1.to(ref_dev, torch.float32), w2_full) * scale
             w_norm = w_tot.norm(dim=1).clamp(min=1e-8)
             self._dora_scale = (dora_sc.to(device=ref_dev, dtype=torch.float32).reshape(-1) / w_norm).to(torch.bfloat16)
         else:
@@ -334,6 +341,32 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         alpha_val = float(alpha) if alpha is not None else None
         return up, down, alpha_val, dora_scale
 
+    def _try_extract_loha(self, patch_data, in_features: int, out_features: int, max_eff_rank: int = 256):
+        if getattr(patch_data, "name", None) != "loha":
+            return None
+        w = getattr(patch_data, "weights", None)
+        if w is None or len(w) < 8:
+            return None
+        w1a, w1b, alpha, w2a, w2b, t1, t2, dora_scale = w[:8]
+        if t1 is not None or t2 is not None or None in (w1a, w1b, w2a, w2b):
+            return None
+        if w1a.ndim != 2 or w1b.ndim != 2 or w2a.ndim != 2 or w2b.ndim != 2:
+            return None
+        r1, r2 = w1b.shape[0], w2b.shape[0]
+        if (
+            w1a.shape != (out_features, r1)
+            or w1b.shape != (r1, in_features)
+            or w2a.shape != (out_features, r2)
+            or w2b.shape != (r2, in_features)
+            or (r1 * r2) > max_eff_rank
+        ):
+            return None
+
+        loha_scale = (float(alpha) / r1) if alpha is not None else 1.0
+        up_eff = (w1a.float()[:, :, None] * w2a.float()[:, None, :]).reshape(out_features, r1 * r2) * loha_scale
+        down_eff = (w1b.float()[:, None, :] * w2b.float()[None, :, :]).reshape(r1 * r2, in_features)
+        return up_eff.to(torch.bfloat16), down_eff.to(torch.bfloat16), float(r1 * r2), dora_scale
+
     def _try_extract_lokr(self, patch_data, in_features: int, out_features: int):
         if getattr(patch_data, "name", None) != "lokr":
             return None
@@ -394,6 +427,13 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
 
                 if function is None and (offset is None or (len(offset) == 3 and offset[0] == 0)):
                     lora_parts = self._try_extract_lora(patch_data)
+                    if lora_parts is None and offset is None:
+                        if ar_mod is not None:
+                            lora_parts = self._try_extract_loha(patch_data, ar_mod.in_features, ar_mod.out_features)
+                        elif qkv_mods is not None:
+                            tot_out = sum(m.qlinear.out_features for m in qkv_mods)
+                            lora_parts = self._try_extract_loha(patch_data, qkv_mods[0].in_features, tot_out)
+
                     if lora_parts is not None:
                         up, down, alpha, dora_scale = lora_parts
                         alpha = alpha if alpha is not None else float(down.shape[0])
@@ -410,7 +450,6 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                                 ar_mod is not None
                                 and len(ar_mod.dora_scales) == 0
                                 and not ar_mod.dense_patches
-                                and not ar_mod.lokr_patches
                             )
                         ):
                             up_dev, down_dev = up.to(device), down.to(device)
@@ -426,7 +465,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                                         m.patches.append((up_part, down_dev, alpha, strength))
                                     continue
 
-                if offset is None and function is None and ar_mod is not None and not ar_mod.dense_patches and not ar_mod.dora_scales:
+                if offset is None and function is None and ar_mod is not None and not ar_mod.dense_patches:
                     lokr_parts = self._try_extract_lokr(patch_data, ar_mod.in_features, ar_mod.out_features)
                     if lokr_parts is not None:
                         w1, w2, w2_a, w2_b, alpha_scale = lokr_parts

@@ -121,7 +121,8 @@ def apply_anima_nag(
                     transformer_options = {}
                 if not state["active"] or context is None or state["neg_ctx_projected"] is None:
                     return orig_fn(x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
-                mask = kwargs.get("mask", None)                
+                if mask is None:
+                    mask = kwargs.get("mask", None)      
 
                 q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb)
                 q = q.transpose(1, 2)
