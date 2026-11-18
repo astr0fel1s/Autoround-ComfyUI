@@ -4,6 +4,48 @@ import torch.nn.functional as F
 import comfy.ops
 
 
+def _conv3d_via_conv2d(x, weight, bias=None, stride=(1, 1, 1), padding=(0, 0, 0), dilation=(1, 1, 1), groups=1):
+    b, c_in, _, h, w = x.shape
+    c_out, _, kt, _, _ = weight.shape
+    st, sh, sw = stride
+    pt, ph, pw = padding
+    dt, dh, dw = dilation
+
+    if pt > 0:
+        x = F.pad(x, (0, 0, 0, 0, pt, pt))
+
+    t_out = (x.size(2) - ((kt - 1) * dt + 1)) // st + 1
+    if t_out <= 0:
+        return F.conv3d(x, weight, bias, stride=stride, padding=(0, ph, pw), dilation=dilation, groups=groups)
+
+    if weight.dtype != x.dtype:
+        weight = weight.to(dtype=x.dtype)
+    if bias is not None and bias.dtype != x.dtype:
+        bias = bias.to(dtype=x.dtype)
+
+    out = None
+    for idx in range(kt):
+        xs = x[:, :, idx * dt : idx * dt + t_out * st : st]  # (B, C_in, T_out, H, W)
+        x_2d = xs.permute(0, 2, 1, 3, 4).reshape(b * t_out, c_in, h, w)
+        w_2d = weight[:, :, idx].contiguous()
+        y_2d = F.conv2d(
+            x_2d,
+            w_2d,
+            bias=(bias if idx == 0 else None),
+            stride=(sh, sw),
+            padding=(ph, pw),
+            dilation=(dh, dw),
+            groups=groups,
+        )
+        if out is None:
+            out = y_2d
+        else:
+            out.add_(y_2d)
+
+    _, _, h_out, w_out = out.shape
+    return out.reshape(b, t_out, c_out, h_out, w_out).permute(0, 2, 1, 3, 4)
+
+
 def _patch_seedvr2_vae_module(fsm) -> int:
     from comfy.ldm.seedvr.vae import (
         Downsample3D,
@@ -17,9 +59,43 @@ def _patch_seedvr2_vae_module(fsm) -> int:
 
     patched = 0
 
+    def _hook_conv_forward(conv_mod):
+        orig_conv_forward = conv_mod._conv_forward
+
+        def _conv2d_fallback(self, input, weight, bias, _orig=orig_conv_forward, **kwargs):
+            if (
+                not kwargs.get("autopad", False)
+                and getattr(fsm, "_seedvr2d_enabled", True)
+                and torch.is_tensor(input)
+                and input.ndim == 5
+                and isinstance(self.padding, tuple)
+                and self.padding_mode == "zeros"
+            ):
+                return _conv3d_via_conv2d(
+                    input,
+                    weight,
+                    bias,
+                    stride=self.stride,
+                    padding=self.padding,
+                    dilation=self.dilation,
+                    groups=self.groups,
+                )
+            return _orig(input, weight, bias, **kwargs)
+
+        conv_mod._conv_forward = types.MethodType(_conv2d_fallback, conv_mod)
+
     for mod in fsm.modules():
         if isinstance(mod, InflatedCausalConv3d):
             orig_forward = mod.forward
+            orig_ck_applies = mod._ck_applies
+
+            def _no_ck_when_enabled(self, x, _orig=orig_ck_applies):
+                if getattr(fsm, "_seedvr2d_enabled", True):
+                    return False
+                return _orig(x)
+
+            mod._ck_applies = types.MethodType(_no_ck_when_enabled, mod)
+            _hook_conv_forward(mod)
 
             def _conv2d_forward(
                 self,
@@ -89,6 +165,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
             patched += 1
 
         elif isinstance(mod, Upsample3D):
+            _hook_conv_forward(mod.upscale_conv)
             orig_run = mod.run
 
             def _upsample_2d_run(self, source, memory_state, memory_cache, _orig=orig_run):
@@ -184,7 +261,7 @@ class SeedVR2DVAE:
         fsm._seedvr2d_enabled = bool(enabled)
         count = _patch_seedvr2_vae_module(fsm)
         if count:
-            print(f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path (T=1)")
+            print(f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path (T=1 single + T>1 batched)")
         return (vae,)
 
 
@@ -193,5 +270,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "SeedVR2DVAE": "SeedVR2D VAE (2D Still-Image Fast Path)",
+    "SeedVR2DVAE": "SeedVR2D VAE (2D Still-Image & Video Fast Path)",
 }

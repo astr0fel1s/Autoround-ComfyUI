@@ -125,13 +125,13 @@ def _get_or_load(folder_path):
         return _MODEL_CACHE[folder_path]
 
     # Offload any previously cached encoder before loading a new one
-    for cached_path, (cached_model, _, _) in _MODEL_CACHE.items():
+    for cached_path, (cached_model, _, _, _) in _MODEL_CACHE.items():
         if cached_path != folder_path:
             cached_model.to("cpu")
     comfy.model_management.soft_empty_cache()
 
     import auto_round  # noqa: F401 - registers AutoRound quantization config
-    from transformers import AutoModel, AutoModelForImageTextToText, AutoTokenizer
+    from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
     with open(os.path.join(folder_path, "config.json"), "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -140,20 +140,30 @@ def _get_or_load(folder_path):
     tokenizer = AutoTokenizer.from_pretrained(folder_path)
     exec_device = comfy.model_management.get_torch_device()
 
-    load_cls = AutoModelForImageTextToText if "Qwen3VLForConditionalGeneration" in archs else AutoModel
+    if "Qwen3VLForConditionalGeneration" in archs or "Qwen3_5ForConditionalGeneration" in archs:
+        load_cls = AutoModelForImageTextToText
+    elif any(a.endswith("ForCausalLM") for a in archs):
+        load_cls = AutoModelForCausalLM
+    else:
+        load_cls = AutoModel
     model = load_cls.from_pretrained(
         folder_path,
         device_map={"": exec_device},
         dtype=torch.bfloat16,
     )
 
+    try:
+        processor = AutoProcessor.from_pretrained(folder_path)
+    except Exception:
+        processor = None
+
     model.eval()
     swapped = _patch_autoround_clip_linears(model)
     if swapped:
         print(f"[AutoRoundCLIP] Swapped {swapped} W4A16 layers to TritonW4A16Linear")
 
-    _MODEL_CACHE[folder_path] = (model, tokenizer, archs)
-    return model, tokenizer, archs
+    _MODEL_CACHE[folder_path] = (model, tokenizer, processor, archs)
+    return model, tokenizer, processor, archs
 
 
 class AutoRoundCLIPWrapper:
@@ -171,7 +181,117 @@ class AutoRoundCLIPWrapper:
         return 0
 
     def tokenize(self, text, return_word_ids=False, **kwargs):
-        return {"raw_text": text}
+        return {
+            "raw_text": text,
+            "skip_template": kwargs.get("skip_template", False),
+            "thinking": kwargs.get("thinking", False),
+            "system_prompt": kwargs.get("system_prompt", ""),
+            "image": kwargs.get("image", None),
+            "images": kwargs.get("images", None),
+        }
+
+    def generate(
+        self,
+        tokens,
+        do_sample=True,
+        max_length=256,
+        temperature=1.0,
+        top_k=50,
+        top_p=0.95,
+        min_p=0.0,
+        repetition_penalty=1.0,
+        seed=None,
+        presence_penalty=0.0,
+        mtp=True,
+        **kwargs,
+    ):
+        from PIL import Image
+        model, tokenizer, processor, _ = _get_or_load(self.folder_path)
+        exec_device = comfy.model_management.get_torch_device()
+
+        first_param = next(model.parameters(), None)
+        if first_param is not None and first_param.device != exec_device:
+            model.to(exec_device)
+
+        raw_text = tokens["raw_text"] if isinstance(tokens, dict) else str(tokens)
+        skip_template = tokens.get("skip_template", False) if isinstance(tokens, dict) else False
+        thinking = tokens.get("thinking", False) if isinstance(tokens, dict) else False
+        system_prompt = tokens.get("system_prompt", "") if isinstance(tokens, dict) else ""
+
+        # Collect optional ComfyUI [B, H, W, C] image tensors if passed to TextGenerate
+        pil_images = []
+        if isinstance(tokens, dict):
+            raw_imgs = tokens.get("images") or ([] if tokens.get("image") is None else [tokens["image"]])
+            if torch.is_tensor(raw_imgs):
+                raw_imgs = [raw_imgs]
+            for img_tensor in raw_imgs:
+                if img_tensor is None:
+                    continue
+                for frame in img_tensor:
+                    arr = (frame.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+                    pil_images.append(Image.fromarray(arr))
+
+        if skip_template or raw_text.startswith("<|im_start|>"):
+            formatted = raw_text
+        else:
+            content = [{"type": "image"} for _ in pil_images] + [{"type": "text", "text": raw_text}]
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": content if pil_images else raw_text})
+            formatted = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=thinking,
+            )
+
+        if pil_images and processor is not None:
+            model_inputs = processor(text=[formatted], images=pil_images, return_tensors="pt")
+        else:
+            model_inputs = tokenizer(formatted, return_tensors="pt", add_special_tokens=False)
+
+        model_inputs = {
+            k: (v.to(exec_device, dtype=torch.bfloat16) if torch.is_tensor(v) and v.is_floating_point()
+                else v.to(exec_device) if torch.is_tensor(v) else v)
+            for k, v in model_inputs.items()
+        }
+        input_len = model_inputs["input_ids"].shape[1]
+
+        gen_kwargs = {
+            "max_new_tokens": max_length,
+            "do_sample": do_sample,
+            "use_cache": True,
+        }
+        if do_sample:
+            gen_kwargs.update({
+                "temperature": temperature,
+                "top_k": top_k,
+                "top_p": top_p,
+                "repetition_penalty": repetition_penalty,
+            })
+            if min_p and min_p > 0.0:
+                gen_kwargs["min_p"] = min_p
+        elif repetition_penalty != 1.0:
+            gen_kwargs["repetition_penalty"] = repetition_penalty
+
+        if seed is not None:
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
+        try:
+            with torch.inference_mode():
+                out = model.generate(**model_inputs, **gen_kwargs)
+            return out[0, input_len:].tolist()
+        finally:
+            if self.offload_to_cpu:
+                model.to("cpu")
+                comfy.model_management.soft_empty_cache()
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        _, tokenizer, _, _ = _get_or_load(self.folder_path)
+        return tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
     def encode_from_tokens_scheduled(self, tokens, unprojected=False, add_dict=None, show_pbar=True):
         cond, pooled = self.encode_from_tokens(tokens, return_pooled=True)
@@ -182,7 +302,7 @@ class AutoRoundCLIPWrapper:
 
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
         raw_text = tokens["raw_text"] if isinstance(tokens, dict) else str(tokens)
-        model, tokenizer, _ = _get_or_load(self.folder_path)
+        model, tokenizer, _, _ = _get_or_load(self.folder_path)
         exec_device = comfy.model_management.get_torch_device()
 
         first_param = next(model.parameters(), None)
@@ -230,7 +350,9 @@ class AutoRoundCLIPWrapper:
                     input_ids = encoded["input_ids"].to(exec_device)
                     attention_mask = encoded["attention_mask"].to(exec_device)
 
-                    outputs = model(
+                    backbone = getattr(model, "model", model)
+                    lang_model = getattr(backbone, "language_model", backbone)
+                    outputs = lang_model(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         use_cache=False,
