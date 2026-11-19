@@ -3,7 +3,6 @@ import comfy.patcher_extension
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
 from comfy.ldm.moss_image.model import (
     modulate,
-    modulated_rms_norm,
     residual,
     rope_split_half,
 )
@@ -51,6 +50,7 @@ def apply_moss_nag(
         "txt_neg": None,
         "pe_neg": None,
         "cache_key": None,
+        "cur_txt_neg": None,
     }
 
     def _clear_cache(*_args):
@@ -58,6 +58,7 @@ def apply_moss_nag(
         state["txt_neg"] = None
         state["pe_neg"] = None
         state["cache_key"] = None
+        state["cur_txt_neg"] = None
 
     def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
         cur_sigma = extract_cur_sigma(t)
@@ -67,10 +68,12 @@ def apply_moss_nag(
         finally:
             state["active"] = False
 
-    def _diffusion_model_wrapper(executor, x, timestep, context, transformer_options=None, **kwargs):
+    def _diffusion_model_wrapper(executor, x, timestep, *args, **kwargs):
+        context = args[0] if len(args) > 0 else kwargs.get("context", None)
+        transformer_options = args[1] if len(args) > 1 else kwargs.get("transformer_options", None)
         if transformer_options is None:
             transformer_options = {}
-        if state["active"]:
+        if state["active"] and context is not None:
             _, _, H, W = x.shape
             pos_txt_len = context.shape[1]
             refs = kwargs.get("ref_latents", [])
@@ -100,7 +103,11 @@ def apply_moss_nag(
                 state["pe_neg"] = pe_neg
                 state["cache_key"] = cache_key
 
-        return executor(x, timestep, context, transformer_options, **kwargs)
+        state["cur_txt_neg"] = None
+        try:
+            return executor(x, timestep, *args, **kwargs)
+        finally:
+            state["cur_txt_neg"] = None
 
     model_patcher.add_wrapper_with_key(
         comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
@@ -119,11 +126,11 @@ def apply_moss_nag(
         orig_forward = getattr(block.forward, "_autoround_nag_orig", block.forward)
 
         def _make_patched_block(blk, orig_fn):
-            def _patched_block(x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+            def _patched_block(x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
                 if not state["active"] or kv_out is not None or state["txt_neg"] is None:
-                    return orig_fn(x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask)
+                    return orig_fn(x, mod, pe, transformer_options, ref, ref_kv, kv_out, mask, **kwargs)
 
                 B = x.shape[0]
                 img_len = state["img_len"]
@@ -160,28 +167,60 @@ def apply_moss_nag(
                     preferred_attention=blk.comfy_attention,
                 )
 
-                # 2. Negative text-only path (solo per i token immagine q_roped[:, :img_len])
-                txt_neg = state["txt_neg"]
-                if txt_neg.shape[0] != B:
-                    if txt_neg.shape[0] == 1:
-                        txt_neg = txt_neg.expand(B, -1, -1)
-                    elif B % txt_neg.shape[0] == 0:
-                        txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
-                    else:
-                        txt_neg = txt_neg[:1].expand(B, -1, -1)
+                # 2. Negative text-only path (evolved per block so it stays in layer-N distribution)
+                txt_neg = state["cur_txt_neg"]
+                if txt_neg is None:
+                    txt_neg = state["txt_neg"]
+                    if txt_neg.shape[0] != B:
+                        if txt_neg.shape[0] == 1:
+                            txt_neg = txt_neg.expand(B, -1, -1)
+                        elif B % txt_neg.shape[0] == 0:
+                            txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
+                        else:
+                            txt_neg = txt_neg[:1].expand(B, -1, -1)
 
-                y_neg = modulated_rms_norm(txt_neg, blk.norm1, mod[1], mod[0])
+                y_neg = modulate(txt_neg, blk.norm1, mod, 0, None)
                 if blk.fused_qkv:
-                    _, k_neg, v_neg = blk.proj["qkv"](y_neg).chunk(3, dim=-1)
+                    q_neg, k_neg, v_neg = blk.proj["qkv"](y_neg).chunk(3, dim=-1)
                 else:
-                    k_neg, v_neg = blk.proj["k"](y_neg), blk.proj["v"](y_neg)
+                    q_neg, k_neg, v_neg = blk.proj["q"](y_neg), blk.proj["k"](y_neg), blk.proj["v"](y_neg)
                 del y_neg
 
                 neg_len = k_neg.shape[1]
+                q_neg = rope_split_half(
+                    blk.q_norm(q_neg.view(B, neg_len, heads, -1)),
+                    state["pe_neg"],
+                ).flatten(2)
                 k_neg = rope_split_half(
                     blk.k_norm(k_neg.view(B, neg_len, heads, -1)),
                     state["pe_neg"],
                 ).flatten(2)
+
+                # Advance txt_neg to layer N+1 (~30-50 tokens, practically free)
+                z_neg_txt = optimized_attention(
+                    AttentionTensorContainer(q_neg),
+                    AttentionTensorContainer(k_neg),
+                    AttentionTensorContainer(v_neg),
+                    heads,
+                    mask=None,
+                    transformer_options=transformer_options,
+                    preferred_attention=blk.comfy_attention,
+                )
+                del q_neg
+                txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
+                del z_neg_txt
+                y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
+                y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
+                txt_neg = residual(
+                    txt_neg,
+                    comfy.ops.linear_input_act(blk.proj["ffn_down"], y_neg_ffn, "situ"),
+                    mod,
+                    5,
+                    None,
+                )
+                del y_neg_ffn
+                state["cur_txt_neg"] = txt_neg
+                del txt_neg
 
                 # Sostituisce i token di testo positivi con quelli negativi (mantenendo img + eventuali ref)
                 if ref_kv is not None:

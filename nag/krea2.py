@@ -59,11 +59,13 @@ def apply_krea2_nag(
         "cache_key": None,
     }
 
+    state["cur_txt_neg"] = None
     def _clear_cache(*_args):
         state["active"] = False
         state["txt_neg"] = None
         state["freqs_neg"] = None
         state["cache_key"] = None
+        state["cur_txt_neg"] = None
 
     def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
         cur_sigma = extract_cur_sigma(t)
@@ -73,7 +75,9 @@ def apply_krea2_nag(
         finally:
             state["active"] = False
 
-    def _diffusion_model_wrapper(executor, x, timestep, context=None, transformer_options=None, **kwargs):
+    def _diffusion_model_wrapper(executor, x, timestep, *args, **kwargs):
+        context = args[0] if len(args) > 0 else kwargs.get("context", None)
+        transformer_options = args[3] if len(args) > 3 else kwargs.get("transformer_options", None)
         if transformer_options is None:
             transformer_options = {}
         if state["active"] and context is not None:
@@ -96,7 +100,11 @@ def apply_krea2_nag(
                 state["freqs_neg"] = freqs_neg
                 state["cache_key"] = cache_key
 
-        return executor(x, timestep, context=context, transformer_options=transformer_options, **kwargs)
+        state["cur_txt_neg"] = None
+        try:
+            return executor(x, timestep, *args, **kwargs)
+        finally:
+            state["cur_txt_neg"] = None
 
     model_patcher.add_wrapper_with_key(
         comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
@@ -115,11 +123,11 @@ def apply_krea2_nag(
         orig_forward = getattr(block.forward, "_autoround_nag_orig", block.forward)
 
         def _make_patched_block(blk, orig_fn):
-            def _patched_block(x, vec, freqs, mask=None, transformer_options=None):
+            def _patched_block(x, vec, freqs, mask=None, transformer_options=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
                 if not state["active"] or state["txt_neg"] is None:
-                    return orig_fn(x, vec, freqs, mask, transformer_options=transformer_options)
+                    return orig_fn(x, vec, freqs, mask, transformer_options=transformer_options, **kwargs)
 
                 B, L, _ = x.shape
                 pos_txt_len = state["pos_txt_len"]
@@ -127,7 +135,7 @@ def apply_krea2_nag(
                 img_start = pos_txt_len
                 img_end = pos_txt_len + img_len
                 if img_end > L:
-                    return orig_fn(x, vec, freqs, mask, transformer_options=transformer_options)
+                    return orig_fn(x, vec, freqs, mask, transformer_options=transformer_options, **kwargs)
 
                 prescale, preshift, pregate, postscale, postshift, postgate = blk.mod(vec)
                 h_in = (1 + prescale) * blk.prenorm(x) + preshift
@@ -161,35 +169,57 @@ def apply_krea2_nag(
                 )
                 del k_pos_gqa, v_pos_gqa
 
-                # 2. Negative text-only path (applied only to target image queries)
-                txt_neg = state["txt_neg"]
-                if txt_neg.shape[0] != B:
-                    if txt_neg.shape[0] == 1:
-                        txt_neg = txt_neg.expand(B, -1, -1)
-                    elif B % txt_neg.shape[0] == 0:
-                        txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
-                    else:
-                        txt_neg = txt_neg[:1].expand(B, -1, -1)
+                # 2. Negative text-only path (evolved per block so it stays in layer-N distribution)
+                txt_neg = state["cur_txt_neg"]
+                if txt_neg is None:
+                    txt_neg = state["txt_neg"]
+                    if txt_neg.shape[0] != B:
+                        if txt_neg.shape[0] == 1:
+                            txt_neg = txt_neg.expand(B, -1, -1)
+                        elif B % txt_neg.shape[0] == 0:
+                            txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
+                        else:
+                            txt_neg = txt_neg[:1].expand(B, -1, -1)
 
                 h_neg = (1 + prescale) * blk.prenorm(txt_neg) + preshift
-                k_neg, v_neg = attn.wk(h_neg), attn.wv(h_neg)
+                q_neg, k_neg, v_neg, gate_neg = (
+                    attn.wq(h_neg), attn.wk(h_neg), attn.wv(h_neg), attn.gate(h_neg)
+                )
                 del h_neg
 
                 neg_len = k_neg.shape[1]
+                q_neg = q_neg.view(B, neg_len, heads, head_dim).transpose(1, 2)
                 k_neg = k_neg.view(B, neg_len, kvheads, head_dim).transpose(1, 2)
                 v_neg = v_neg.view(B, neg_len, kvheads, head_dim).transpose(1, 2)
-                _, k_neg = attn.qknorm(k_neg, k_neg)
+                q_neg, k_neg = attn.qknorm(q_neg, k_neg)
                 if state["freqs_neg"] is not None:
-                    k_neg, _ = apply_rope(k_neg, k_neg, state["freqs_neg"])
+                    q_neg, k_neg = apply_rope(q_neg, k_neg, state["freqs_neg"])
 
                 k_neg_full = torch.cat((k_neg, k_pos[:, :, img_start:]), dim=2)
                 v_neg_full = torch.cat((v_neg, v_pos[:, :, img_start:]), dim=2)
-                del k_pos, v_pos, k_neg, v_neg
+                del k_pos, v_pos
 
                 if kvheads != heads:
                     rep = heads // kvheads
+                    k_neg_gqa = k_neg.repeat_interleave(rep, dim=1)
+                    v_neg_gqa = v_neg.repeat_interleave(rep, dim=1)
                     k_neg_full = k_neg_full.repeat_interleave(rep, dim=1)
                     v_neg_full = v_neg_full.repeat_interleave(rep, dim=1)
+                else:
+                    k_neg_gqa, v_neg_gqa = k_neg, v_neg
+                del k_neg, v_neg
+
+                # Advance txt_neg to layer N+1 (~30 tokens, practically free)
+                z_neg_txt = optimized_attention_masked(
+                    q_neg, k_neg_gqa, v_neg_gqa, heads,
+                    mask=None, skip_reshape=True, transformer_options=transformer_options,
+                )
+                del q_neg, k_neg_gqa, v_neg_gqa
+                txt_neg = txt_neg + pregate * attn.wo(z_neg_txt * F.sigmoid(gate_neg))
+                del z_neg_txt, gate_neg
+                txt_neg = txt_neg + postgate * blk.mlp((1 + postscale) * blk.postnorm(txt_neg) + postshift)
+                state["cur_txt_neg"] = txt_neg
+                del txt_neg
 
                 z_neg_img = optimized_attention_masked(
                     q_pos[:, :, img_start:img_end], k_neg_full, v_neg_full, heads,
