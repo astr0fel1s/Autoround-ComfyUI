@@ -151,7 +151,7 @@ class HipW8A8Linear(torch.nn.Module):
         out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
         if M == 0:
             return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
-        M_pad = 32 if M <= 16 else M
+        M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
         shape_key = (M_pad, N, K)
 
         if x_2d.is_cuda and (K % 8 == 0) and (N % 8 == 0) and (shape_key not in _UNSUPPORTED_INT_MM_SHAPES):

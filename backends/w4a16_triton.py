@@ -251,6 +251,16 @@ class TritonW4A16Linear(torch.nn.Module):
         if M == 0:
             return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)        
 
+        if not x_2d.is_cuda:
+            w_deq = self.dequantize_weight()
+            if w_deq.device != dev:
+                w_deq = w_deq.to(dev)
+            b_cpu = self.bias.to(device=dev, dtype=torch.bfloat16) if self.bias is not None else None
+            out = torch.nn.functional.linear(x_2d, w_deq.to(torch.bfloat16), b_cpu)
+            if out.dtype != out_dtype:
+                out = out.to(out_dtype)
+            return out.reshape(*orig_shape[:-1], N)
+
         if self.qweight.device != dev:
             headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
             needed_bytes = (

@@ -178,7 +178,15 @@ class AutoRoundCLIPWrapper:
         return AutoRoundCLIPWrapper(self.folder_path, self.encoder_type, self.offload_to_cpu)
 
     def get_ram_usage(self):
-        return 0
+        entry = _MODEL_CACHE.get(self.folder_path)
+        if entry is None:
+            return 0
+        model = entry[0]
+        total = 0
+        for t in (*model.parameters(), *model.buffers()):
+            if t.device.type == "cpu":
+                total += t.numel() * t.element_size()
+        return total
 
     def tokenize(self, text, return_word_ids=False, **kwargs):
         return {
@@ -330,15 +338,20 @@ class AutoRoundCLIPWrapper:
                     tapped = torch.stack([outputs.hidden_states[k] for k in KREA2_TAP_LAYERS], dim=1)
 
                     id_list = input_ids[0].tolist()
+                    im_start_id = tokenizer.convert_tokens_to_ids("<|im_start|>")
+                    if im_start_id is None or im_start_id == tokenizer.unk_token_id:
+                        im_start_id = 151644
+                    user_header = tokenizer.encode("user\n", add_special_tokens=False) or [872, 198]
                     template_end = 0
                     count_im_start = 0
                     for i, tok_id in enumerate(id_list):
-                        if tok_id == 151644 and count_im_start < 2:
+                        if tok_id == im_start_id and count_im_start < 2:
                             template_end = i
                             count_im_start += 1
-                    if tapped.shape[2] > (template_end + 3):
-                        if id_list[template_end + 1] == 872 and id_list[template_end + 2] == 198:
-                            template_end += 3
+                    hdr_len = len(user_header)
+                    if tapped.shape[2] > (template_end + 1 + hdr_len):
+                        if id_list[template_end + 1 : template_end + 1 + hdr_len] == user_header:
+                            template_end += 1 + hdr_len
 
                     tapped = tapped[:, :, template_end:, :]
                     b, n, seq, h = tapped.shape

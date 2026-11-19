@@ -327,7 +327,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         if reshape is not None:
             return None
         if mid is not None:
-            mid_2d = mid.squeeze()
+            mid_2d = mid.squeeze(-1).squeeze(-1) if mid.ndim == 4 and mid.shape[2:] == (1, 1) else mid
             if mid_2d.ndim == 2 and mid_2d.shape[1] == down.shape[0] and up.shape[1] == mid_2d.shape[0]:
                 down = (mid_2d.to(torch.float32) @ down.reshape(down.shape[0], -1).to(torch.float32)).to(down.dtype)
             else:

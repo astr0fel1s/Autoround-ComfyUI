@@ -1,12 +1,12 @@
 import torch
-import comfy.patcher_extension
+import comfy.ops
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
 from comfy.ldm.moss_image.model import (
     modulate,
     residual,
     rope_split_half,
 )
-from .common import apply_nag_blend, extract_cur_sigma
+from .common import align_batch, apply_nag_blend, register_nag_hooks
 
 
 def is_moss_model(dm) -> bool:
@@ -60,17 +60,9 @@ def apply_moss_nag(
         state["cache_key"] = None
         state["cur_txt_neg"] = None
 
-    def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
-        cur_sigma = extract_cur_sigma(t)
-        state["active"] = (end_sigma <= cur_sigma <= start_sigma)
-        try:
-            return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
-        finally:
-            state["active"] = False
-
     def _diffusion_model_wrapper(executor, x, timestep, *args, **kwargs):
-        context = args[0] if len(args) > 0 else kwargs.get("context", None)
-        transformer_options = args[1] if len(args) > 1 else kwargs.get("transformer_options", None)
+        context = kwargs.get("context", args[0] if len(args) > 0 else None)
+        transformer_options = kwargs.get("transformer_options", args[1] if len(args) > 1 else None)
         if transformer_options is None:
             transformer_options = {}
         if state["active"] and context is not None:
@@ -109,17 +101,8 @@ def apply_moss_nag(
         finally:
             state["cur_txt_neg"] = None
 
-    model_patcher.add_wrapper_with_key(
-        comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
-    )
-    model_patcher.add_wrapper_with_key(
-        comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "autoround_nag", _diffusion_model_wrapper
-    )
-    model_patcher.add_callback_with_key(
-        comfy.patcher_extension.CallbacksMP.ON_CLEANUP, "autoround_nag", _clear_cache
-    )
-    model_patcher.add_callback_with_key(
-        comfy.patcher_extension.CallbacksMP.ON_DETACH, "autoround_nag", _clear_cache
+    register_nag_hooks(
+        model_patcher, state, start_sigma, end_sigma, _diffusion_model_wrapper, _clear_cache
     )
 
     for idx, block in enumerate(dm.layers):
@@ -170,14 +153,7 @@ def apply_moss_nag(
                 # 2. Negative text-only path (evolved per block so it stays in layer-N distribution)
                 txt_neg = state["cur_txt_neg"]
                 if txt_neg is None:
-                    txt_neg = state["txt_neg"]
-                    if txt_neg.shape[0] != B:
-                        if txt_neg.shape[0] == 1:
-                            txt_neg = txt_neg.expand(B, -1, -1)
-                        elif B % txt_neg.shape[0] == 0:
-                            txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
-                        else:
-                            txt_neg = txt_neg[:1].expand(B, -1, -1)
+                    txt_neg = align_batch(state["txt_neg"], B)
 
                 y_neg = modulate(txt_neg, blk.norm1, mod, 0, None)
                 if blk.fused_qkv:
@@ -246,12 +222,13 @@ def apply_moss_nag(
                 del q_roped, k_roped, k_pos, v_pos, v, k_neg, v_neg, k_neg_full, v_neg_full
 
                 # Applica il blend NAG solo ai token immagine
-                img_nag = apply_nag_blend(z_pos[:, :img_len], z_neg_img, nag_scale, nag_tau, nag_alpha)
-                out = torch.cat((img_nag, z_pos[:, img_len:]), dim=1)
-                del z_pos, z_neg_img, img_nag
+                z_pos[:, :img_len] = apply_nag_blend(
+                    z_pos[:, :img_len], z_neg_img, nag_scale, nag_tau, nag_alpha
+                )
+                del z_neg_img
 
-                x = residual(x, blk.proj["o"](out), mod, 2, ref)
-                del out
+                x = residual(x, blk.proj["o"](z_pos), mod, 2, ref)
+                del z_pos
                 y = modulate(x, blk.norm2, mod, 3, ref)
                 y = blk.proj["ffn_up_gate"](y)
                 return residual(x, comfy.ops.linear_input_act(blk.proj["ffn_down"], y, "situ"), mod, 5, ref)

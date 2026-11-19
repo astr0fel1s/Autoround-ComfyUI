@@ -82,6 +82,11 @@ def load_autoround_base_model(model_path: str, model_name: str):
                     f"[AutoRoundDiTLoader] in_features={mod.in_features} non divisibile per num_groups={num_groups} su {name}"
                 )
 
+            if mod.out_features % 8 != 0:
+                raise ValueError(
+                    f"[AutoRoundDiTLoader] out_features={mod.out_features} non divisibile per 8 su {name}"
+                )
+
             group_size = mod.in_features // num_groups
             if group_size < 32 or group_size % 32 != 0:
                 raise ValueError(

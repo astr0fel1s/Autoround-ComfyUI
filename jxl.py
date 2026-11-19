@@ -58,6 +58,8 @@ class SaveImageJXL:
     ):
         if not _HAS_JXL:
             raise RuntimeError("pillow-jxl-plugin is not installed in ComfyUI's Python env.")
+        if len(images) == 0:
+            return {"ui": {"images": []}}
 
         filename_prefix += self.prefix_append
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
@@ -103,10 +105,12 @@ class LoadImageJXL:
     @classmethod
     def INPUT_TYPES(cls):
         input_dir = folder_paths.get_input_directory()
-        files = [
-            f for f in os.listdir(input_dir)
-            if os.path.isfile(os.path.join(input_dir, f)) and f.lower().endswith((".jxl", ".png", ".jpg", ".jpeg", ".webp"))
-        ]
+        files = []
+        if os.path.isdir(input_dir):
+            files = [
+                f for f in os.listdir(input_dir)
+                if os.path.isfile(os.path.join(input_dir, f)) and f.lower().endswith((".jxl", ".png", ".jpg", ".jpeg", ".webp"))
+            ]
         return {
             "required": {
                 "image": (sorted(files), {"image_upload": True}),
@@ -119,17 +123,19 @@ class LoadImageJXL:
 
     def load_image(self, image):
         image_path = folder_paths.get_annotated_filepath(image)
-        img = Image.open(image_path)
-        img = ImageOps.exif_transpose(img)
+        with Image.open(image_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            if img.mode == "P" and "transparency" in img.info:
+                img = img.convert("RGBA")
 
-        if "A" in img.getbands():
-            alpha = np.array(img.getchannel("A")).astype(np.float32) / 255.0
-            mask = 1.0 - torch.from_numpy(alpha)
-        else:
-            mask = torch.zeros((img.height, img.width), dtype=torch.float32)
+            if "A" in img.getbands():
+                alpha = np.array(img.getchannel("A")).astype(np.float32) / 255.0
+                mask = 1.0 - torch.from_numpy(alpha)
+            else:
+                mask = torch.zeros((img.height, img.width), dtype=torch.float32)
 
-        rgb = img.convert("RGB")
-        arr = np.array(rgb).astype(np.float32) / 255.0
+            rgb = img.convert("RGB")
+            arr = np.array(rgb).astype(np.float32) / 255.0
         tensor = torch.from_numpy(arr)[None, ...]
         return (tensor, mask.unsqueeze(0))
 

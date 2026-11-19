@@ -1,9 +1,8 @@
 import torch
 import torch.nn.functional as F
-import comfy.patcher_extension
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import optimized_attention_masked
-from .common import apply_nag_blend, extract_cur_sigma
+from .common import align_batch, apply_nag_blend, register_nag_hooks
 
 
 def is_krea2_model(dm) -> bool:
@@ -67,17 +66,9 @@ def apply_krea2_nag(
         state["cache_key"] = None
         state["cur_txt_neg"] = None
 
-    def _apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs):
-        cur_sigma = extract_cur_sigma(t)
-        state["active"] = (end_sigma <= cur_sigma <= start_sigma)
-        try:
-            return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
-        finally:
-            state["active"] = False
-
     def _diffusion_model_wrapper(executor, x, timestep, *args, **kwargs):
-        context = args[0] if len(args) > 0 else kwargs.get("context", None)
-        transformer_options = args[3] if len(args) > 3 else kwargs.get("transformer_options", None)
+        context = kwargs.get("context", args[0] if len(args) > 0 else None)
+        transformer_options = kwargs.get("transformer_options", args[3] if len(args) > 3 else None)
         if transformer_options is None:
             transformer_options = {}
         if state["active"] and context is not None:
@@ -106,17 +97,8 @@ def apply_krea2_nag(
         finally:
             state["cur_txt_neg"] = None
 
-    model_patcher.add_wrapper_with_key(
-        comfy.patcher_extension.WrappersMP.APPLY_MODEL, "autoround_nag", _apply_model_wrapper
-    )
-    model_patcher.add_wrapper_with_key(
-        comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "autoround_nag", _diffusion_model_wrapper
-    )
-    model_patcher.add_callback_with_key(
-        comfy.patcher_extension.CallbacksMP.ON_CLEANUP, "autoround_nag", _clear_cache
-    )
-    model_patcher.add_callback_with_key(
-        comfy.patcher_extension.CallbacksMP.ON_DETACH, "autoround_nag", _clear_cache
+    register_nag_hooks(
+        model_patcher, state, start_sigma, end_sigma, _diffusion_model_wrapper, _clear_cache
     )
 
     for idx, block in enumerate(dm.blocks):
@@ -172,14 +154,7 @@ def apply_krea2_nag(
                 # 2. Negative text-only path (evolved per block so it stays in layer-N distribution)
                 txt_neg = state["cur_txt_neg"]
                 if txt_neg is None:
-                    txt_neg = state["txt_neg"]
-                    if txt_neg.shape[0] != B:
-                        if txt_neg.shape[0] == 1:
-                            txt_neg = txt_neg.expand(B, -1, -1)
-                        elif B % txt_neg.shape[0] == 0:
-                            txt_neg = txt_neg.repeat(B // txt_neg.shape[0], 1, 1)
-                        else:
-                            txt_neg = txt_neg[:1].expand(B, -1, -1)
+                    txt_neg = align_batch(state["txt_neg"], B)
 
                 h_neg = (1 + prescale) * blk.prenorm(txt_neg) + preshift
                 q_neg, k_neg, v_neg, gate_neg = (
@@ -227,21 +202,13 @@ def apply_krea2_nag(
                 )
                 del q_pos, k_neg_full, v_neg_full
 
-                img_nag = apply_nag_blend(
+                z_pos[:, img_start:img_end] = apply_nag_blend(
                     z_pos[:, img_start:img_end], z_neg_img, nag_scale, nag_tau, nag_alpha
                 )
-                if img_start > 0 and img_end < L:
-                    out = torch.cat((z_pos[:, :img_start], img_nag, z_pos[:, img_end:]), dim=1)
-                elif img_start > 0:
-                    out = torch.cat((z_pos[:, :img_start], img_nag), dim=1)
-                elif img_end < L:
-                    out = torch.cat((img_nag, z_pos[:, img_end:]), dim=1)
-                else:
-                    out = img_nag
-                del z_pos, z_neg_img, img_nag
+                del z_neg_img
 
-                attn_out = attn.wo(out * F.sigmoid(gate))
-                del out, gate
+                attn_out = attn.wo(z_pos * F.sigmoid(gate))
+                del z_pos, gate
 
                 x = x + pregate * attn_out
                 del attn_out
