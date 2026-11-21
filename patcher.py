@@ -168,18 +168,28 @@ class AutoRoundLinear(torch.nn.Module):
         out = self.qlinear(x)
         has_runtime_delta = (self._merged_lora is not None) or bool(self.lokr_patches)
 
-        if has_runtime_delta:
-            orig_shape = x.shape
+        if has_runtime_delta and out.numel() > 0:
             x_2d = x.reshape(-1, self.in_features)
             x_bf = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
-            delta_tot = None
+            can_inplace_out = out.is_contiguous()
+            out_2d = out.reshape(-1, self.out_features)
 
             if self._merged_lora is not None:
                 down_t, up_t = self._merged_lora
                 if down_t.device != x_bf.device:
                     down_t = down_t.to(x_bf.device)
                     up_t = up_t.to(x_bf.device)
-                delta_tot = (x_bf @ down_t) @ up_t
+                h = x_bf @ down_t
+                if can_inplace_out and out_2d.dtype == torch.bfloat16 and up_t.dtype == torch.bfloat16:
+                    out_2d.addmm_(h, up_t)
+                else:
+                    d_lora = h @ up_t
+                    if can_inplace_out:
+                        out_2d.add_(d_lora.to(out_2d.dtype) if d_lora.dtype != out_2d.dtype else d_lora)
+                    else:
+                        out = out + d_lora.to(out.dtype).reshape_as(out)
+                        can_inplace_out = out.is_contiguous()
+                        out_2d = out.reshape(-1, self.out_features)
 
             for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
                 if w1.device != x_bf.device:
@@ -195,11 +205,12 @@ class AutoRoundLinear(torch.nn.Module):
                 else:
                     h = (x_3d @ w2_b.t()) @ w2_a.t()
                 d_lokr = torch.einsum("rq,mqp->mrp", w1, h).reshape(x_bf.shape[0], self.out_features) * scale
-                delta_tot = d_lokr if delta_tot is None else (delta_tot + d_lokr)
-
-            if delta_tot is not None:
-                delta_tot = delta_tot.reshape(*orig_shape[:-1], self.out_features)
-                out = out + (delta_tot if delta_tot.dtype == out.dtype else delta_tot.to(out.dtype))
+                if can_inplace_out:
+                    out_2d.add_(d_lokr.to(out_2d.dtype) if d_lokr.dtype != out_2d.dtype else d_lokr)
+                else:
+                    out = out + d_lokr.to(out.dtype).reshape_as(out)
+                    can_inplace_out = out.is_contiguous()
+                    out_2d = out.reshape(-1, self.out_features)
 
         if self._dora_scale is not None:
             sc_src = self._dora_scale.to(out.device) if self._dora_scale.device != out.device else self._dora_scale
@@ -207,9 +218,9 @@ class AutoRoundLinear(torch.nn.Module):
             bias = getattr(self.qlinear, "bias", None)
             if bias is not None:
                 b = bias.to(device=out.device, dtype=out.dtype)
-                out = (out - b) * sc + b
+                out.sub_(b).mul_(sc).add_(b)
             else:
-                out = out * sc
+                out.mul_(sc)
 
         return out
 
