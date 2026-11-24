@@ -10,6 +10,7 @@ def apply_higs(
     end_percent: float = 0.85,
 ) -> None:
     ms = model_patcher.get_model_object("model_sampling")
+    sigma_max = max(float(ms.sigma_max), 1e-6)
     start_sigma = float(ms.percent_to_sigma(start_percent))
     end_sigma = float(ms.percent_to_sigma(end_percent))
 
@@ -39,7 +40,7 @@ def apply_higs(
         out = denoised
 
         # Apply guidance inside [end_sigma, start_sigma]
-        if w_higs != 0.0 and (end_sigma <= cur_sigma <= start_sigma):
+        if w_higs != 0.0 and (end_sigma - 1e-5 <= cur_sigma <= start_sigma + 1e-5):
             d_f32 = denoised.float()
             delta = d_f32 - prev_ema
 
@@ -54,9 +55,11 @@ def apply_higs(
 
             out = (d_f32 + w_higs * delta).to(denoised.dtype)
 
-        # Advance EMA only when sigma moves forward (safe for 2nd-order samplers)
+        # Advance EMA with step-size-invariant decay when sigma moves forward
         if cur_sigma < state["last_sigma"] - 1e-6:
-            state["ema"] = ema_alpha * denoised.detach().float() + (1.0 - ema_alpha) * prev_ema
+            dt_norm = (state["last_sigma"] - cur_sigma) / sigma_max
+            alpha_eff = 1.0 - (1.0 - ema_alpha) ** (dt_norm / 0.125)
+            state["ema"] = alpha_eff * denoised.detach().float() + (1.0 - alpha_eff) * prev_ema
             state["last_sigma"] = cur_sigma
 
         return out
@@ -71,9 +74,26 @@ class AutoRoundHiGS:
         return {
             "required": {
                 "model": ("MODEL",),
-                "w_higs": ("FLOAT", {"default": 0.35, "min": 0.0, "max": 2.0, "step": 0.05}),
-                "ema_alpha": ("FLOAT", {"default": 0.75, "min": 0.05, "max": 0.99, "step": 0.05}),
-                "eta": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "w_higs": (
+                    "FLOAT",
+                    {
+                        "default": 0.35,
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "Detail crispness and LoRA/style adherence (steers away from past-step EMA). Sweet spot: 0.20–0.45 for 4–8 steps, 0.50–1.0 for 20+ steps. Values too high can cause ringing or over-sharpening."
+                    },
+                ),
+                "eta": (
+                    "FLOAT",
+                    {
+                        "default": 0.50,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Controls how much global contrast, brightness, and saturation punch rides along (0 = pure detail, 1 = unfiltered). Try 0.35–0.50; high eta paired with high w_higs can oversaturate or burn highlights."
+                    },
+                ),
                 "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
                 "end_percent": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0, "step": 0.05}),
             }
@@ -83,12 +103,12 @@ class AutoRoundHiGS:
     FUNCTION = "patch"
     CATEGORY = "AutoRound"
 
-    def patch(self, model, w_higs, ema_alpha, eta, start_percent, end_percent):
+    def patch(self, model, w_higs, eta, start_percent, end_percent):
         m = model.clone()
         apply_higs(
             m,
             w_higs=w_higs,
-            ema_alpha=ema_alpha,
+            ema_alpha=0.75,
             eta=eta,
             start_percent=start_percent,
             end_percent=end_percent,
