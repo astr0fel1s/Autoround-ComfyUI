@@ -8,13 +8,14 @@ import comfy.k_diffusion.sampling as k_sampling
 
 def _is_flow_model(model) -> bool:
     cur = model
-    for _ in range(4):
+    for _ in range(6):
         ms = getattr(cur, "model_sampling", None)
         if ms is not None:
             return isinstance(ms, comfy.model_sampling.CONST)
-        cur = getattr(cur, "inner_model", None)
-        if cur is None:
+        nxt = getattr(cur, "inner_model", None) or getattr(cur, "model", None)
+        if nxt is None or nxt is cur:
             break
+        cur = nxt
     return False
 
 
@@ -43,6 +44,10 @@ def sample_dmd2_flow(
     for i in trange(len(sigmas) - 1, disable=disable):
         sigma_cur = sigmas[i]
         sigma_next = sigmas[i + 1]
+
+        if sigma_cur <= 0:
+            continue
+
         denoised = model(x, sigma_cur * s_in, **extra_args)
 
         if callback is not None:
@@ -98,9 +103,9 @@ def _make_dmd2_preset(eta_val: float):
 
 
 _PRESETS = {
-    "dmd2_flow_low": 0.25,   # mostly Euler, gentle bislerp cleanup
+    "dmd2_flow_low": 0.25,   # mostly Euler (~97% ODE), tight pass-1 adherence
     "dmd2_flow": 0.45,       # sweet-spot hybrid (Euler adherence + LCM smoothness)
-    "dmd2_flow_high": 0.75,  # mostly fresh consistency noise
+    "dmd2_flow_high": 0.75,  # mostly fresh consistency noise, strong latent cleanup
     "dmd2_flow_lcm": 1.00,   # exact flow-matching DMD2/LCM (1-t)*x0 + t*noise
 }
 
@@ -113,3 +118,28 @@ def register_dmd2_samplers():
             comfy.samplers.KSampler.SAMPLERS.append(name)
         if isinstance(ksampler_names, list) and name not in ksampler_names:
             ksampler_names.append(name)
+
+
+class SamplerDMD2Flow:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "eta": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.0, "step": 0.05}),
+            }
+        }
+
+    RETURN_TYPES = ("SAMPLER",)
+    CATEGORY = "sampling/custom_sampling/samplers"
+    FUNCTION = "get_sampler"
+
+    def get_sampler(self, eta: float):
+        return (comfy.samplers.KSAMPLER(sample_dmd2_flow, extra_options={"eta": eta}),)
+
+NODE_CLASS_MAPPINGS = {
+    "SamplerDMD2Flow": SamplerDMD2Flow,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "SamplerDMD2Flow": "DMD2 Flow Sampler",
+}
