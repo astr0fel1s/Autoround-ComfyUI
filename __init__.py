@@ -26,6 +26,8 @@ from .guidance import (
     NODE_CLASS_MAPPINGS as HIGS_NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as HIGS_NODE_DISPLAY_NAME_MAPPINGS,
 )
+from .samplers.dmd2 import register_dmd2_samplers
+register_dmd2_samplers()
 
 class AutoRoundDiTLoader:
     @classmethod
