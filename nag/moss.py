@@ -32,12 +32,15 @@ def apply_moss_nag(
     nag_alpha: float,
     start_percent: float,
     end_percent: float,
+    cfg_zero_star: bool = False,
 ) -> bool:
     dm = model_patcher.model.diffusion_model
     if not is_moss_model(dm):
         return False
 
     neg_cond = nag_negative[0][0]
+    if neg_cond.ndim == 2:
+        neg_cond = neg_cond.unsqueeze(0)
     ms = model_patcher.get_model_object("model_sampling")
     start_sigma = float(ms.percent_to_sigma(start_percent))
     end_sigma = float(ms.percent_to_sigma(end_percent))
@@ -81,10 +84,11 @@ def apply_moss_nag(
             state["pos_txt_len"] = pos_txt_len
 
             neg_len = neg_cond.shape[1]
-            cache_key = (neg_len, f_offset, x.device, x.dtype)
+            neg_f_offset = (pos_txt_len + f_offset) - neg_len
+            cache_key = (neg_len, neg_f_offset, x.device, x.dtype)
             if state["cache_key"] != cache_key:
                 with torch.no_grad():
-                    pe_neg = dm.rope(0, 0, neg_len, x.device, transformer_options, f_offset=f_offset)
+                    pe_neg = dm.rope(0, 0, neg_len, x.device, transformer_options, f_offset=neg_f_offset)
                     txt_neg = dm.text_embedder(
                         neg_cond.to(device=x.device, dtype=x.dtype),
                         pe_neg,
@@ -105,10 +109,12 @@ def apply_moss_nag(
         model_patcher, state, start_sigma, end_sigma, _diffusion_model_wrapper, _clear_cache
     )
 
+    num_layers = len(dm.layers)
     for idx, block in enumerate(dm.layers):
         orig_forward = getattr(block.forward, "_autoround_nag_orig", block.forward)
+        is_last = idx == (num_layers - 1)
 
-        def _make_patched_block(blk, orig_fn):
+        def _make_patched_block(blk, orig_fn, is_last_layer):
             def _patched_block(x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
@@ -120,7 +126,7 @@ def apply_moss_nag(
                 pos_txt_len = state["pos_txt_len"]
                 heads = blk.num_heads
 
-                # 1. Positive path prep (identica a moss_image/model.py)
+                # 1. Positive path prep (mirrors moss_image/model.py)
                 y = modulate(x, blk.norm1, mod, 0, ref)
                 if blk.fused_qkv:
                     q, k, v = blk.proj["qkv"](y).chunk(3, dim=-1)
@@ -163,42 +169,45 @@ def apply_moss_nag(
                 del y_neg
 
                 neg_len = k_neg.shape[1]
-                q_neg = rope_split_half(
-                    blk.q_norm(q_neg.view(B, neg_len, heads, -1)),
-                    state["pe_neg"],
-                ).flatten(2)
                 k_neg = rope_split_half(
                     blk.k_norm(k_neg.view(B, neg_len, heads, -1)),
                     state["pe_neg"],
                 ).flatten(2)
 
-                # Advance txt_neg to layer N+1 (~30-50 tokens, practically free)
-                z_neg_txt = optimized_attention(
-                    AttentionTensorContainer(q_neg),
-                    AttentionTensorContainer(k_neg),
-                    AttentionTensorContainer(v_neg),
-                    heads,
-                    mask=None,
-                    transformer_options=transformer_options,
-                    preferred_attention=blk.comfy_attention,
-                )
-                del q_neg
-                txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
-                del z_neg_txt
-                y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
-                y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
-                txt_neg = residual(
-                    txt_neg,
-                    comfy.ops.linear_input_act(blk.proj["ffn_down"], y_neg_ffn, "situ"),
-                    mod,
-                    5,
-                    None,
-                )
-                del y_neg_ffn
-                state["cur_txt_neg"] = txt_neg
+                if not is_last_layer:
+                    # Advance txt_neg to layer N+1 (~30-50 tokens, practically free)
+                    q_neg = rope_split_half(
+                        blk.q_norm(q_neg.view(B, neg_len, heads, -1)),
+                        state["pe_neg"],
+                    ).flatten(2)
+                    z_neg_txt = optimized_attention(
+                        AttentionTensorContainer(q_neg),
+                        AttentionTensorContainer(k_neg),
+                        AttentionTensorContainer(v_neg),
+                        heads,
+                        mask=None,
+                        transformer_options=transformer_options,
+                        preferred_attention=blk.comfy_attention,
+                    )
+                    del q_neg
+                    txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
+                    del z_neg_txt
+                    y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
+                    y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
+                    txt_neg = residual(
+                        txt_neg,
+                        comfy.ops.linear_input_act(blk.proj["ffn_down"], y_neg_ffn, "situ"),
+                        mod,
+                        5,
+                        None,
+                    )
+                    del y_neg_ffn
+                    state["cur_txt_neg"] = txt_neg
+                else:
+                    del q_neg
                 del txt_neg
 
-                # Sostituisce i token di testo positivi con quelli negativi (mantenendo img + eventuali ref)
+                # Replace positive text tokens with negative ones (preserving image + any ref tokens)
                 if ref_kv is not None:
                     k_neg_full = torch.cat((k_roped[:, :img_len], k_neg, ref_kv[:, 0]), dim=1)
                     v_neg_full = torch.cat((v[:, :img_len], v_neg, ref_kv[:, 1]), dim=1)
@@ -221,9 +230,14 @@ def apply_moss_nag(
                 )
                 del q_roped, k_roped, k_pos, v_pos, v, k_neg, v_neg, k_neg_full, v_neg_full
 
-                # Applica il blend NAG solo ai token immagine
+                # Apply NAG blend to image tokens only
                 z_pos[:, :img_len] = apply_nag_blend(
-                    z_pos[:, :img_len], z_neg_img, nag_scale, nag_tau, nag_alpha
+                    z_pos[:, :img_len],
+                    z_neg_img,
+                    nag_scale,
+                    nag_tau,
+                    nag_alpha,
+                    cfg_zero_star=cfg_zero_star,
                 )
                 del z_neg_img
 
@@ -238,7 +252,7 @@ def apply_moss_nag(
 
         model_patcher.add_object_patch(
             f"diffusion_model.layers.{idx}.forward",
-            _make_patched_block(block, orig_forward),
+            _make_patched_block(block, orig_forward, is_last),
         )
 
     return True

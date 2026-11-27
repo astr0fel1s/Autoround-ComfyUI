@@ -8,9 +8,14 @@ def apply_nag_blend(
     scale: float,
     tau: float,
     alpha: float,
+    cfg_zero_star: bool = False,
 ) -> torch.Tensor:
     z_p = z_pos.float()
     z_n = z_neg.float()
+    if cfg_zero_star:
+        denom = (z_n * z_n).sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        s_star = ((z_p * z_n).sum(dim=-1, keepdim=True) / denom).clamp(0.0, 2.0)
+        z_n = z_n * s_star
     z_hat = z_p * scale - z_n * (scale - 1.0)
 
     norm_p = torch.linalg.vector_norm(z_p, ord=1, dim=-1, keepdim=True).clamp(min=1e-6)
@@ -55,7 +60,7 @@ def register_nag_hooks(
         executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs
     ):
         cur_sigma = extract_cur_sigma(t)
-        state["active"] = end_sigma <= cur_sigma <= start_sigma
+        state["active"] = (end_sigma - 1e-5) <= cur_sigma <= (start_sigma + 1e-5)
         try:
             return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
         finally:

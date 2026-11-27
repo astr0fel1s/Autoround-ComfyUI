@@ -10,7 +10,7 @@ _NAG_BACKENDS = (
 
 
 class AutoRoundNAG:
-    """Applica Normalized Attention Guidance (neg_txt-only) a CFG=1 su DiT supportati."""
+    """Applies Normalized Attention Guidance (neg_txt-only) at CFG=1 on supported DiTs."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -68,24 +68,33 @@ class AutoRoundNAG:
                         "tooltip": "Sampling end percentage where NAG stops.",
                     },
                 ),
-            }
+            },
+            "optional": {
+                "cfg_zero_star": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Project negative branch onto positive branch (CFG-Zero*) before NAG extrapolation.",
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "apply"
-    CATEGORY = "loaders/AutoRound"
+    CATEGORY = "AutoRound"
 
-    def apply(self, model, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent):
+    def apply(self, model, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent, cfg_zero_star=False):
         if nag_scale <= 1.0 or nag_alpha <= 0.0 or start_percent >= end_percent or not nag_negative:
             return (model,)
 
         m = model.clone()
         for backend_fn in _NAG_BACKENDS:
-            if backend_fn(m, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent):
+            if backend_fn(m, nag_negative, nag_scale, nag_tau, nag_alpha, start_percent, end_percent, cfg_zero_star=cfg_zero_star):
                 return (m,)
 
         dm_name = type(m.model.diffusion_model).__name__
-        print(f"[AutoRoundNAG] Architettura non ancora supportata ({dm_name}); bypassato.")
+        print(f"[AutoRoundNAG] Architecture not supported yet ({dm_name}); bypassing.")
         return (model,)
 
 

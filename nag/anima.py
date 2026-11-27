@@ -26,6 +26,7 @@ def apply_anima_nag(
     nag_alpha: float,
     start_percent: float,
     end_percent: float,
+    cfg_zero_star: bool = False,
 ) -> bool:
     dm = model_patcher.model.diffusion_model
     if not is_anima_model(dm):
@@ -101,15 +102,13 @@ def apply_anima_nag(
             def _patched_forward(x, context=None, mask=None, rope_emb=None, transformer_options=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
-                if mask is None:
-                    mask = kwargs.get("mask", None)
                 if not state["active"] or context is None or state["neg_ctx_projected"] is None:
                     if mask is not None:
                         return orig_fn(
-                            x, context=context, mask=mask, rope_emb=rope_emb, transformer_options=transformer_options
+                            x, context=context, mask=mask, rope_emb=rope_emb, transformer_options=transformer_options, **kwargs
                         )
                     return orig_fn(
-                        x, context=context, rope_emb=rope_emb, transformer_options=transformer_options
+                        x, context=context, rope_emb=rope_emb, transformer_options=transformer_options, **kwargs
                     )
 
                 q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb)
@@ -131,15 +130,18 @@ def apply_anima_nag(
                 k_neg = align_batch(cached[0], q.shape[0])
                 v_neg = align_batch(cached[1], q.shape[0])
 
+                pref_attn = getattr(mod, "comfy_attention", None)
                 z_pos = optimized_attention(
                     q, k_pos, v_pos, mod.n_heads,
                     mask=mask, skip_reshape=True, transformer_options=transformer_options,
+                    preferred_attention=pref_attn,
                 )
                 z_neg = optimized_attention(
                     q, k_neg, v_neg, mod.n_heads,
                     mask=None, skip_reshape=True, transformer_options=transformer_options,
+                    preferred_attention=pref_attn,
                 )
-                z_nag = apply_nag_blend(z_pos, z_neg, nag_scale, nag_tau, nag_alpha)
+                z_nag = apply_nag_blend(z_pos, z_neg, nag_scale, nag_tau, nag_alpha, cfg_zero_star=cfg_zero_star)
                 return mod.output_proj(z_nag)
 
             _patched_forward._autoround_nag_orig = orig_fn
