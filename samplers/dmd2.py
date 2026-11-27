@@ -121,11 +121,22 @@ def register_dmd2_samplers():
 
 
 class SamplerDMD2Flow:
+    DESCRIPTION = "Hybrid Euler/LCM consistency sampler for distilled flow-matching and epsilon models (also registered as dmd2_flow_* presets in KSampler)."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "eta": ("FLOAT", {"default": 0.45, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "eta": (
+                    "FLOAT",
+                    {
+                        "default": 0.45,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Ancestral/consistency noise injection (0.0 = deterministic Euler, 1.0 = full LCM re-noising). Sweet spot: 0.35-0.55 for 4-8 step distilled models.",
+                    },
+                ),
             }
         }
 

@@ -10,6 +10,7 @@ _NAG_BACKENDS = (
 
 
 class AutoRoundNAG:
+    DESCRIPTION = "Normalized Attention Guidance (NAG): applies negative text guidance inside cross/joint attention at CFG=1 for Anima, Krea2, and MOSS Image without a second full uncond pass."
     """Applies Normalized Attention Guidance (neg_txt-only) at CFG=1 on supported DiTs."""
 
     @classmethod
@@ -25,7 +26,7 @@ class AutoRoundNAG:
                         "min": 1.0,
                         "max": 20.0,
                         "step": 0.1,
-                        "tooltip": "Guidance extrapolate scale (1.0 disables NAG).",
+                        "tooltip": "Guidance extrapolation scale (1.0 disables NAG). Sweet spot: 2.5-5.0.",
                     },
                 ),
                 "nag_tau": (
@@ -35,7 +36,7 @@ class AutoRoundNAG:
                         "min": 1.0,
                         "max": 10.0,
                         "step": 0.1,
-                        "tooltip": "L1 norm clamping ratio relative to positive attention output.",
+                        "tooltip": "L1 norm clamping ratio relative to positive attention output (prevents overshoot). Sweet spot: 2.0-3.5.",
                     },
                 ),
                 "nag_alpha": (
@@ -45,7 +46,7 @@ class AutoRoundNAG:
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.05,
-                        "tooltip": "Blend factor between clamped NAG output (1.0) and positive output (0.0).",
+                        "tooltip": "Blend factor between clamped NAG output (1.0) and positive output (0.0). Sweet spot: 0.20-0.50.",
                     },
                 ),
                 "start_percent": (

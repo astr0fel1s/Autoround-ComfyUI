@@ -237,12 +237,20 @@ def _patch_seedvr2_vae_module(fsm) -> int:
 
 
 class SeedVR2DVAE:
+    DESCRIPTION = "Patches SeedVR2 VideoAutoencoderKLWrapper 3D convolutions and resamplers to use faster Conv2d paths without mutating sibling VAE branches."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "vae": ("VAE",),
-                "enabled": ("BOOLEAN", {"default": True}),
+                "enabled": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Replace SeedVR2 3D convolutions/resamplers with faster 2D Conv2d equivalents on a cloned VAE branch.",
+                    },
+                ),
             }
         }
 

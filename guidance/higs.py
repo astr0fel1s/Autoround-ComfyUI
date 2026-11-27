@@ -118,6 +118,8 @@ def apply_higs(
 
 
 class AutoRoundHiGS:
+    DESCRIPTION = "History-Guided Sampling (Ortho-HiGS): steers each step away from a step-size-invariant EMA of past predictions for sharper detail and LoRA/style adherence, with optional frequency band scaling and APG norm clamping."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -143,13 +145,58 @@ class AutoRoundHiGS:
                         "tooltip": "Controls how much global contrast, brightness, and saturation punch rides along (0 = pure detail, 1 = unfiltered). Try 0.35–0.50; high eta paired with high w_higs can oversaturate or burn highlights."
                     },
                 ),
-                "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "end_percent": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "start_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Sampling progress (0.0-1.0) where HiGS starts applying.",
+                    },
+                ),
+                "end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.85,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Sampling progress (0.0-1.0) where HiGS stops. Stopping around 0.80-0.85 keeps final textures clean.",
+                    },
+                ),
             },
             "optional": {
-                "w_low_mult": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 3.0, "step": 0.05}),
-                "w_high_mult": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 3.0, "step": 0.05}),
-                "max_norm_ratio": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.05}),
+                "w_low_mult": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "tooltip": "Low-frequency (global lighting/structure) multiplier on the HiGS update (1.0 = neutral). Lower (0.3-0.8) to avoid color/contrast shifts while boosting fine detail.",
+                    },
+                ),
+                "w_high_mult": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "tooltip": "High-frequency (edges/fine textures) multiplier on the HiGS update (1.0 = neutral). Try 1.1-1.5 for extra crispness; pair with max_norm_ratio if artifacts appear.",
+                    },
+                ),
+                "max_norm_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "tooltip": "APG-style L2 norm clamp on the HiGS update relative to the denoised latent (0.0 = off). Try 0.15-0.35 when pushing w_higs or w_high_mult high to prevent blown-out norms.",
+                    },
+                ),
             },
         }
 

@@ -2,22 +2,102 @@ from .anima import apply_anima_spatial_cache
 
 
 class AutoRoundSpatialCache:
+    DESCRIPTION = "Accelerates Anima DiT inference by skipping low-velocity spatial tokens in middle blocks and forecasting skipped tokens with damped 1st-order Spatial TaylorSeer."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "model": ("MODEL",),
-                "threshold": ("FLOAT", {"default": 0.85, "min": 0.10, "max": 3.0, "step": 0.05}),
-                "min_ratio": ("FLOAT", {"default": 0.30, "min": 0.10, "max": 1.0, "step": 0.05}),
-                "max_ratio": ("FLOAT", {"default": 0.85, "min": 0.10, "max": 1.0, "step": 0.05}),
-                "warmup_steps": ("INT", {"default": 2, "min": 1, "max": 16, "step": 1}),
-                "skip_first_blocks": ("INT", {"default": 2, "min": 0, "max": 12, "step": 1}),
-                "skip_last_blocks": ("INT", {"default": 2, "min": 0, "max": 12, "step": 1}),
-                "final_step_full": ("BOOLEAN", {"default": True}),
+                "threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.85,
+                        "min": 0.10,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "tooltip": "Accumulated normalized token velocity required before a spatial token is recomputed. Higher = more skipping (faster); lower = higher fidelity. Sweet spot: 0.70-1.10.",
+                    },
+                ),
+                "min_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.30,
+                        "min": 0.10,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Minimum fraction of spatial tokens always computed per cached step (aligned to 32). Sweet spot: 0.25-0.40.",
+                    },
+                ),
+                "max_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.85,
+                        "min": 0.10,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Maximum fraction of spatial tokens computed on a cached step before falling back to a full pass. Sweet spot: 0.75-0.90.",
+                    },
+                ),
+                "warmup_steps": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 16,
+                        "step": 1,
+                        "tooltip": "Number of initial full-token steps before caching begins. Keep >= 2 so TaylorSeer has a true velocity estimate on the first sparse step.",
+                    },
+                ),
+                "skip_first_blocks": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 0,
+                        "max": 12,
+                        "step": 1,
+                        "tooltip": "Number of early transformer blocks always run at full resolution to preserve global composition. Sweet spot: 2-3.",
+                    },
+                ),
+                "skip_last_blocks": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 0,
+                        "max": 12,
+                        "step": 1,
+                        "tooltip": "Number of final transformer blocks always run at full resolution to preserve sharp output detail. Sweet spot: 2-3.",
+                    },
+                ),
+                "final_step_full": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Force the final denoising step to run on all tokens for clean finishing detail (recommended).",
+                    },
+                ),
             },
             "optional": {
-                "taylor_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "taylor_decay": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "taylor_scale": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "1st-order TaylorSeer extrapolation strength for skipped ('cold') tokens. Sweet spot: 0.4-0.6. Set 0.0 for zero-order hold with zero extra VRAM.",
+                    },
+                ),
+                "taylor_decay": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Per-step velocity damping for tokens that remain cold across consecutive steps (keeps extrapolation bounded). Sweet spot: 0.4-0.6.",
+                    },
+                ),
             },
         }
 

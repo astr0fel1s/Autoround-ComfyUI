@@ -20,6 +20,8 @@ except ImportError:
 
 
 class SaveImageJXL:
+    DESCRIPTION = "Saves images in JPEG XL (.jxl) format with optional ComfyUI workflow EXIF metadata."
+
     def __init__(self):
         self.output_dir = folder_paths.get_output_directory()
         self.type = "output"
@@ -30,10 +32,40 @@ class SaveImageJXL:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "filename_prefix": ("STRING", {"default": "ComfyUI"}),
-                "lossless": ("BOOLEAN", {"default": True}),
-                "quality": ("INT", {"default": 92, "min": 1, "max": 100, "step": 1}),
-                "effort": ("INT", {"default": 7, "min": 1, "max": 9, "step": 1}),
+                "filename_prefix": (
+                    "STRING",
+                    {
+                        "default": "ComfyUI",
+                        "tooltip": "Output filename prefix (supports ComfyUI %batch_num% and subfolder paths).",
+                    },
+                ),
+                "lossless": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Bit-exact lossless JPEG XL compression (overrides quality to 100).",
+                    },
+                ),
+                "quality": (
+                    "INT",
+                    {
+                        "default": 92,
+                        "min": 1,
+                        "max": 100,
+                        "step": 1,
+                        "tooltip": "Lossy quality when lossless is disabled (1-100; 88-95 is visually near-lossless).",
+                    },
+                ),
+                "effort": (
+                    "INT",
+                    {
+                        "default": 7,
+                        "min": 1,
+                        "max": 9,
+                        "step": 1,
+                        "tooltip": "Encoder compression effort (1 = fastest, 9 = smallest file / slowest). 7 is a good default.",
+                    },
+                ),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -102,6 +134,8 @@ class SaveImageJXL:
 
 
 class LoadImageJXL:
+    DESCRIPTION = "Loads JPEG XL (.jxl) and standard image formats with EXIF orientation handling and alpha mask extraction."
+
     @classmethod
     def INPUT_TYPES(cls):
         input_dir = folder_paths.get_input_directory()
@@ -113,7 +147,13 @@ class LoadImageJXL:
             ]
         return {
             "required": {
-                "image": (sorted(files), {"image_upload": True}),
+                "image": (
+                    sorted(files),
+                    {
+                        "image_upload": True,
+                        "tooltip": "Image file (.jxl, .png, .jpg, .webp) from ComfyUI's input directory.",
+                    },
+                ),
             }
         }
 

@@ -425,13 +425,27 @@ class AutoRoundCLIPWrapper:
 
 
 class AutoRoundCLIPLoader:
+    DESCRIPTION = "Loads AutoRound-quantized Qwen3 / Qwen3-VL text encoders for Krea2 and MOSS Image."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model_folder": (_find_autoround_folders(),),
-                "type": (["krea2", "moss_image"],),
-                "offload_to_cpu": ("BOOLEAN", {"default": False}),
+                "model_folder": (
+                    _find_autoround_folders(),
+                    {"tooltip": "AutoRound-quantized Qwen3/Qwen3-VL folder inside models/text_encoders/."},
+                ),
+                "type": (
+                    ["krea2", "moss_image"],
+                    {"tooltip": "Target text encoder integration: krea2 (Qwen3) or moss_image (Qwen3-VL)."},
+                ),
+                "offload_to_cpu": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Move the quantized text encoder to CPU RAM between runs to save VRAM.",
+                    },
+                ),
             }
         }
 

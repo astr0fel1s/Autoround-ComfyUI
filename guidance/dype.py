@@ -239,17 +239,67 @@ def apply_dype(
 
 
 class AutoRoundDyPE:
+    DESCRIPTION = "Dynamic Position Extrapolation (DyPE): smoothly compresses RoPE spatial coordinates during early denoising steps to prevent duplicated anatomy/subjects above training resolution, then decays to 1.0 for crisp native detail."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "model": ("MODEL",),
-                "base_resolution": ("INT", {"default": 1024, "min": 256, "max": 4096, "step": 64}),
-                "auto_scale": ("BOOLEAN", {"default": True}),
-                "max_scale": ("FLOAT", {"default": 2.0, "min": 1.0, "max": 4.0, "step": 0.05}),
-                "start_percent": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "end_percent": ("FLOAT", {"default": 0.65, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "schedule": (["cosine", "linear", "quadratic"], {"default": "cosine"}),
+                "base_resolution": (
+                    "INT",
+                    {
+                        "default": 1024,
+                        "min": 256,
+                        "max": 4096,
+                        "step": 64,
+                        "tooltip": "Model's native training resolution in pixels (typically 1024). Auto-scaling activates only when the latent exceeds this size.",
+                    },
+                ),
+                "auto_scale": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Automatically compute per-axis RoPE extrapolation ratios from latent resolution / base_resolution (clamped by max_scale). Disable to force max_scale manually.",
+                    },
+                ),
+                "max_scale": (
+                    "FLOAT",
+                    {
+                        "default": 2.0,
+                        "min": 1.0,
+                        "max": 4.0,
+                        "step": 0.05,
+                        "tooltip": "Maximum RoPE extrapolation ratio (or fixed starting scale when auto_scale is off). E.g. 2.0 covers up to 2048px at base_resolution=1024; 1.0 disables DyPE.",
+                    },
+                ),
+                "start_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Sampling progress (0.0-1.0) where DyPE begins. Keep at 0.0 so global layout forms cleanly from the first step.",
+                    },
+                ),
+                "end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.65,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Sampling progress (0.0-1.0) where RoPE scale finishes decaying back to 1.0. Sweet spot: 0.50-0.70 (lower = crisper fine detail, higher = stronger anti-duplication).",
+                    },
+                ),
+                "schedule": (
+                    ["cosine", "linear", "quadratic"],
+                    {
+                        "default": "cosine",
+                        "tooltip": "Decay curve from peak scale down to 1.0: cosine (smooth balanced default), linear (steady), or quadratic (faster return to native frequencies).",
+                    },
+                ),
             }
         }
 

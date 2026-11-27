@@ -124,13 +124,21 @@ class _SpectralPyramidNoiseGen:
 
 
 class SpectralPyramidNoise:
+    DESCRIPTION = "Custom initial noise generator combining 2D FFT spectral tilting (pink/blue noise) and multi-scale pyramid noise."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "noise_seed": (
                     "INT",
-                    {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "control_after_generate": True},
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 0xFFFFFFFFFFFFFFFF,
+                        "control_after_generate": True,
+                        "tooltip": "Random seed for the base Gaussian and pyramid noise tensors.",
+                    },
                 ),
                 "spectral_alpha": (
                     "FLOAT",
@@ -154,11 +162,23 @@ class SpectralPyramidNoise:
                 ),
                 "pyramid_discount": (
                     "FLOAT",
-                    {"default": 0.8, "min": 0.1, "max": 0.95, "step": 0.05},
+                    {
+                        "default": 0.8,
+                        "min": 0.1,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Amplitude decay factor per coarser pyramid octave (0.1-0.95). Higher values emphasize broader low-frequency structure.",
+                    },
                 ),
                 "pyramid_levels": (
                     "INT",
-                    {"default": 3, "min": 1, "max": 5, "step": 1},
+                    {
+                        "default": 3,
+                        "min": 1,
+                        "max": 5,
+                        "step": 1,
+                        "tooltip": "Number of downsampled spatial octaves blended into the pyramid noise (1-5). 3 is a good default.",
+                    },
                 ),
             }
         }

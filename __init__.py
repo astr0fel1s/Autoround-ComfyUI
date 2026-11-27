@@ -34,11 +34,16 @@ from .samplers import (
 register_dmd2_samplers()
 
 class AutoRoundDiTLoader:
+    DESCRIPTION = "Loads AutoRound/GPTQ W4A16 or W8A8 diffusion transformer checkpoints with Triton/HIP kernels and LoRA/DoRA patching."
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "unet_name": (folder_paths.get_filename_list("diffusion_models"),),
+                "unet_name": (
+                    folder_paths.get_filename_list("diffusion_models"),
+                    {"tooltip": "AutoRound W4A16 or W8A8 diffusion model checkpoint in models/diffusion_models/."},
+                ),
             }
         }
 
