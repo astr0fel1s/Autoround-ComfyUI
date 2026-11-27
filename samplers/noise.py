@@ -6,7 +6,7 @@ import comfy.sample
 
 def _normalize_channels(x: torch.Tensor) -> torch.Tensor:
     mean = x.mean(dim=(-2, -1), keepdim=True)
-    std = x.std(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+    std = x.std(dim=(-2, -1), keepdim=True, unbiased=False).clamp_min(1e-6)
     return (x - mean) / std
 
 
@@ -37,23 +37,44 @@ def _pyramid_noise(
     seed: int,
     levels: int = 3,
     discount: float = 0.8,
+    batch_inds=None,
 ) -> torch.Tensor:
     """Multi-scale bilinearly upsampled Gaussian noise (handles 4D and 5D latents)."""
     h, w = shape[-2], shape[-1]
-    flat_batch = math.prod(shape[:-2])
-    gen = torch.Generator(device="cpu").manual_seed((int(seed) + 1337) & 0x7FFFFFFFFFFFFFFF)
+    batch_size = shape[0]
+    per_item_rest = math.prod(shape[1:-2])
 
-    acc = torch.zeros((flat_batch, 1, h, w), device=device, dtype=torch.float32)
-    for lvl in range(1, levels + 1):
-        scale = 2 ** lvl
-        lh = max(1, h // scale)
-        lw = max(1, w // scale)
-        if lh == h and lw == w:
-            break
-        n = torch.randn((flat_batch, 1, lh, lw), generator=gen, dtype=torch.float32).to(device)
-        up = F.interpolate(n, size=(h, w), mode="bilinear", align_corners=False)
-        acc = acc + (discount ** lvl) * up
+    if batch_inds is None:
+        flat_batch = batch_size * per_item_rest
+        gen = torch.Generator(device="cpu").manual_seed((int(seed) + 1337) & 0x7FFFFFFFFFFFFFFF)
+        acc = torch.zeros((flat_batch, 1, h, w), device=device, dtype=torch.float32)
+        for lvl in range(1, levels + 1):
+            scale = 2 ** lvl
+            lh = max(1, h // scale)
+            lw = max(1, w // scale)
+            if lh == h and lw == w:
+                break
+            n = torch.randn((flat_batch, 1, lh, lw), generator=gen, dtype=torch.float32).to(device)
+            up = F.interpolate(n, size=(h, w), mode="bilinear", align_corners=False)
+            acc = acc + (discount ** lvl) * up
+        return _normalize_channels(acc.view(shape))
 
+    acc_items = []
+    for b_idx in batch_inds:
+        b_seed = (int(seed) + 1337 + int(b_idx)) & 0x7FFFFFFFFFFFFFFF
+        gen = torch.Generator(device="cpu").manual_seed(b_seed)
+        item_acc = torch.zeros((per_item_rest, 1, h, w), device=device, dtype=torch.float32)
+        for lvl in range(1, levels + 1):
+            scale = 2 ** lvl
+            lh = max(1, h // scale)
+            lw = max(1, w // scale)
+            if lh == h and lw == w:
+                break
+            n = torch.randn((per_item_rest, 1, lh, lw), generator=gen, dtype=torch.float32).to(device)
+            up = F.interpolate(n, size=(h, w), mode="bilinear", align_corners=False)
+            item_acc = item_acc + (discount ** lvl) * up
+        acc_items.append(item_acc)
+    acc = torch.cat(acc_items, dim=0)
     return _normalize_channels(acc.view(shape))
 
 
@@ -94,6 +115,7 @@ class _SpectralPyramidNoiseGen:
                 self.seed,
                 levels=self.pyramid_levels,
                 discount=self.pyramid_discount,
+                batch_inds=batch_inds,
             )
             out = math.sqrt(max(0.0, 1.0 - w * w)) * out + w * pyr
             out = _normalize_channels(out)

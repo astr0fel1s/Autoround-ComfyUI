@@ -58,6 +58,7 @@ def _patch_autoround_clip_linears(model) -> int:
             out_features=out_features,
             group_size=group_size,
             bias=(mod_bias is not None),
+            empty_init=True,
         )
         qlinear.register_buffer("qweight", qw.detach())
         qlinear.register_buffer("qzeros", qz.detach())
@@ -113,6 +114,10 @@ def _find_autoround_folders():
 
 
 def _resolve_folder(rel_path):
+    if not rel_path or rel_path == "None":
+        raise FileNotFoundError(
+            "No AutoRound text encoder folder selected. Place a quantized encoder folder (with config.json) in models/text_encoders/."
+        )
     for base_dir in folder_paths.get_folder_paths("text_encoders"):
         candidate = os.path.join(base_dir, rel_path)
         if os.path.isfile(os.path.join(candidate, "config.json")):
@@ -120,15 +125,41 @@ def _resolve_folder(rel_path):
     raise FileNotFoundError(f"AutoRound text encoder folder not found: {rel_path}")
 
 
+def _offload_other_cached_encoders(active_path: str | None) -> bool:
+    offloaded = False
+    for cached_path, (cached_model, _, _) in _MODEL_CACHE.items():
+        if cached_path != active_path:
+            first_param = next(cached_model.parameters(), None)
+            if first_param is not None and first_param.device.type != "cpu":
+                cached_model.to("cpu")
+                offloaded = True
+    if offloaded:
+        comfy.model_management.soft_empty_cache()
+    return offloaded
+
+
+def _ensure_on_device(folder_path: str, model, exec_device):
+    _offload_other_cached_encoders(folder_path)
+    first_param = next(model.parameters(), None)
+    if first_param is not None and first_param.device != exec_device:
+        model.to(exec_device)
+
+
+def _find_krea2_prompt_start(id_list: list[int], im_start_id: int, user_header: list[int]) -> int:
+    hdr_len = len(user_header)
+    n = len(id_list)
+    for i, tok_id in enumerate(id_list):
+        if tok_id == im_start_id and i + 1 + hdr_len <= n:
+            if id_list[i + 1 : i + 1 + hdr_len] == user_header:
+                return i + 1 + hdr_len
+    return 0
+
+
 def _get_or_load(folder_path):
     if folder_path in _MODEL_CACHE:
         return _MODEL_CACHE[folder_path]
 
-    # Offload any previously cached encoder before loading a new one
-    for cached_path, (cached_model, _, _, _) in _MODEL_CACHE.items():
-        if cached_path != folder_path:
-            cached_model.to("cpu")
-    comfy.model_management.soft_empty_cache()
+    _offload_other_cached_encoders(folder_path)
 
     import auto_round  # noqa: F401 - registers AutoRound quantization config
     from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
@@ -162,8 +193,8 @@ def _get_or_load(folder_path):
     if swapped:
         print(f"[AutoRoundCLIP] Swapped {swapped} W4A16 layers to TritonW4A16Linear")
 
-    _MODEL_CACHE[folder_path] = (model, tokenizer, processor, archs)
-    return model, tokenizer, processor, archs
+    _MODEL_CACHE[folder_path] = (model, tokenizer, processor)
+    return model, tokenizer, processor
 
 
 class AutoRoundCLIPWrapper:
@@ -209,24 +240,22 @@ class AutoRoundCLIPWrapper:
         min_p=0.0,
         repetition_penalty=1.0,
         seed=None,
+        # Accepted for ComfyUI TextGenerate interface compatibility
         presence_penalty=0.0,
         mtp=True,
         **kwargs,
     ):
         from PIL import Image
-        model, tokenizer, processor, _ = _get_or_load(self.folder_path)
+        model, tokenizer, processor = _get_or_load(self.folder_path)
         exec_device = comfy.model_management.get_torch_device()
-
-        first_param = next(model.parameters(), None)
-        if first_param is not None and first_param.device != exec_device:
-            model.to(exec_device)
+        _ensure_on_device(self.folder_path, model, exec_device)
 
         raw_text = tokens["raw_text"] if isinstance(tokens, dict) else str(tokens)
         skip_template = tokens.get("skip_template", False) if isinstance(tokens, dict) else False
         thinking = tokens.get("thinking", False) if isinstance(tokens, dict) else False
         system_prompt = tokens.get("system_prompt", "") if isinstance(tokens, dict) else ""
 
-        # Collect optional ComfyUI [B, H, W, C] image tensors if passed to TextGenerate
+        # Collect optional ComfyUI [B, H, W, C] or [H, W, C] image tensors if passed to TextGenerate
         pil_images = []
         if isinstance(tokens, dict):
             raw_imgs = tokens.get("images") or ([] if tokens.get("image") is None else [tokens["image"]])
@@ -235,8 +264,12 @@ class AutoRoundCLIPWrapper:
             for img_tensor in raw_imgs:
                 if img_tensor is None:
                     continue
+                if img_tensor.ndim == 3:
+                    img_tensor = img_tensor.unsqueeze(0)
                 for frame in img_tensor:
                     arr = (frame.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
+                    if arr.ndim == 3 and arr.shape[-1] == 1:
+                        arr = arr.squeeze(-1)
                     pil_images.append(Image.fromarray(arr))
 
         if skip_template or raw_text.startswith("<|im_start|>"):
@@ -247,7 +280,12 @@ class AutoRoundCLIPWrapper:
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": content if pil_images else raw_text})
-            formatted = tokenizer.apply_chat_template(
+            templater = (
+                processor
+                if (pil_images and processor is not None and hasattr(processor, "apply_chat_template"))
+                else tokenizer
+            )
+            formatted = templater.apply_chat_template(
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
@@ -283,14 +321,17 @@ class AutoRoundCLIPWrapper:
         elif repetition_penalty != 1.0:
             gen_kwargs["repetition_penalty"] = repetition_penalty
 
-        if seed is not None:
-            torch.manual_seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-
         try:
             with torch.inference_mode():
-                out = model.generate(**model_inputs, **gen_kwargs)
+                if seed is not None:
+                    devices = [exec_device] if exec_device.type == "cuda" else []
+                    with torch.random.fork_rng(devices=devices):
+                        torch.manual_seed(seed)
+                        if exec_device.type == "cuda":
+                            torch.cuda.manual_seed_all(seed)
+                        out = model.generate(**model_inputs, **gen_kwargs)
+                else:
+                    out = model.generate(**model_inputs, **gen_kwargs)
             return out[0, input_len:].tolist()
         finally:
             if self.offload_to_cpu:
@@ -298,7 +339,7 @@ class AutoRoundCLIPWrapper:
                 comfy.model_management.soft_empty_cache()
 
     def decode(self, token_ids, skip_special_tokens=True):
-        _, tokenizer, _, _ = _get_or_load(self.folder_path)
+        _, tokenizer, _ = _get_or_load(self.folder_path)
         return tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
     def encode_from_tokens_scheduled(self, tokens, unprojected=False, add_dict=None, show_pbar=True):
@@ -310,12 +351,9 @@ class AutoRoundCLIPWrapper:
 
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
         raw_text = tokens["raw_text"] if isinstance(tokens, dict) else str(tokens)
-        model, tokenizer, _, _ = _get_or_load(self.folder_path)
+        model, tokenizer, _ = _get_or_load(self.folder_path)
         exec_device = comfy.model_management.get_torch_device()
-
-        first_param = next(model.parameters(), None)
-        if first_param is not None and first_param.device != exec_device:
-            model.to(exec_device)
+        _ensure_on_device(self.folder_path, model, exec_device)
 
         try:
             with torch.inference_mode():
@@ -335,6 +373,11 @@ class AutoRoundCLIPWrapper:
                         use_cache=False,
                     )
 
+                    if len(outputs.hidden_states) <= max(KREA2_TAP_LAYERS):
+                        raise ValueError(
+                            f"[AutoRoundCLIP] Krea2 requires at least {max(KREA2_TAP_LAYERS) + 1} hidden_states, "
+                            f"but got {len(outputs.hidden_states)}."
+                        )
                     tapped = torch.stack([outputs.hidden_states[k] for k in KREA2_TAP_LAYERS], dim=1)
 
                     id_list = input_ids[0].tolist()
@@ -342,16 +385,9 @@ class AutoRoundCLIPWrapper:
                     if im_start_id is None or im_start_id == tokenizer.unk_token_id:
                         im_start_id = 151644
                     user_header = tokenizer.encode("user\n", add_special_tokens=False) or [872, 198]
-                    template_end = 0
-                    count_im_start = 0
-                    for i, tok_id in enumerate(id_list):
-                        if tok_id == im_start_id and count_im_start < 2:
-                            template_end = i
-                            count_im_start += 1
-                    hdr_len = len(user_header)
-                    if tapped.shape[2] > (template_end + 1 + hdr_len):
-                        if id_list[template_end + 1 : template_end + 1 + hdr_len] == user_header:
-                            template_end += 1 + hdr_len
+                    template_end = _find_krea2_prompt_start(id_list, im_start_id, user_header)
+                    if tapped.shape[2] <= template_end:
+                        template_end = 0
 
                     tapped = tapped[:, :, template_end:, :]
                     b, n, seq, h = tapped.shape

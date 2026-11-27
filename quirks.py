@@ -1,15 +1,17 @@
 import torch
-from .patcher import AutoRoundLinear
 
-_QKV_SPECS = (
+QKV_SPECS = (
     ("qkv", ("q", "k", "v")),
     ("to_qkv", ("to_q", "to_k", "to_v")),
     ("qkv_proj", ("q_proj", "k_proj", "v_proj")),
 )
+_QKV_SPECS = QKV_SPECS
 
 
 def expose_virtual_weight_keys(module, state_dict, prefix, local_metadata):
-    """Espone chiavi .weight virtuali (incluse QKV fuse) per LoraLoader."""
+    """Expose virtual .weight keys (including fused QKV) for LoraLoader."""
+    from .patcher import AutoRoundLinear  # local import avoids cycle with patcher.py
+
     qkv_groups = {}
     for name, mod in module.named_modules():
         if not isinstance(mod, AutoRoundLinear):
@@ -26,7 +28,7 @@ def expose_virtual_weight_keys(module, state_dict, prefix, local_metadata):
 
         base, sep, branch = name.rpartition(".")
         if sep:
-            for fused_name, branches in _QKV_SPECS:
+            for fused_name, branches in QKV_SPECS:
                 if branch in branches:
                     qkv_groups.setdefault((base, fused_name, branches), {})[branch] = ql
 

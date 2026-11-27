@@ -28,8 +28,11 @@ def build_shape_proxy(sd: dict, bits: int = 4) -> dict:
 
 def load_autoround_base_model(model_path: str, model_name: str):
     sd = load_file(model_path, device="cpu")
+    min_broad_matches = max(5, len(sd) // 2)
     for candidate in ("model.diffusion_model.", "diffusion_model.", "net.", "model."):
-        if any(k.startswith(candidate) for k in sd):
+        matches = sum(1 for k in sd if k.startswith(candidate))
+        threshold = 1 if candidate in ("model.diffusion_model.", "diffusion_model.") else min_broad_matches
+        if matches >= threshold:
             sd = comfy.utils.state_dict_prefix_replace(sd, {candidate: ""}, filter_keys=True)
             break
 
@@ -40,7 +43,7 @@ def load_autoround_base_model(model_path: str, model_name: str):
     if model_config is None:
         unet_cfg = comfy.model_detection.detect_unet_config(proxy_sd, "")
         raise RuntimeError(
-            f"Architettura non riconosciuta da ComfyUI per {model_name} | "
+            f"[AutoRoundDiTLoader] Architecture not recognized by ComfyUI for {model_name} | "
             f"unet_cfg={unet_cfg} | keys={list(proxy_sd.keys())[:8]}"
         )
 
@@ -61,11 +64,15 @@ def load_autoround_base_model(model_path: str, model_name: str):
 
         if f"{name}.qweight" in sd:
             qw = sd[f"{name}.qweight"]
-            expected_qw_shape = (mod.in_features // 8, mod.out_features)
-            if tuple(qw.shape) != expected_qw_shape:
+            if qw.dtype != torch.int32:
                 raise ValueError(
-                    f"[AutoRoundDiTLoader] Shape qweight inattesa per {name}: "
-                    f"{tuple(qw.shape)} != {expected_qw_shape} (atteso packing GPTQ/AutoRound)"
+                    f"[AutoRoundDiTLoader] Unexpected qweight dtype for {name}: {qw.dtype} (expected torch.int32)"
+                )
+            expected_qw_shape = (mod.in_features // 8, mod.out_features)
+            if mod.in_features % 8 != 0 or tuple(qw.shape) != expected_qw_shape:
+                raise ValueError(
+                    f"[AutoRoundDiTLoader] Unexpected qweight shape for {name}: "
+                    f"{tuple(qw.shape)} != {expected_qw_shape} (expected GPTQ/AutoRound packing)"
                 )
 
             g_idx_key = f"{name}.g_idx"
@@ -73,25 +80,44 @@ def load_autoround_base_model(model_path: str, model_name: str):
                 g_idx = sd[g_idx_key]
                 if g_idx.numel() > 1 and bool(torch.any(g_idx[1:] < g_idx[:-1])):
                     raise NotImplementedError(
-                        f"[AutoRoundDiTLoader] {name} usa g_idx permutato (act_order/desc_act=True), non supportato."
+                        f"[AutoRoundDiTLoader] {name} uses permuted g_idx (act_order/desc_act=True), which is not supported."
                     )
 
-            num_groups = sd[f"{name}.scales"].shape[0]
-            if mod.in_features % num_groups != 0:
+            scales_key = f"{name}.scales"
+            if scales_key not in sd:
+                raise ValueError(f"[AutoRoundDiTLoader] Missing scales tensor for {name}")
+            sc = sd[scales_key]
+            if sc.ndim != 2 or sc.shape[1] != mod.out_features:
                 raise ValueError(
-                    f"[AutoRoundDiTLoader] in_features={mod.in_features} non divisibile per num_groups={num_groups} su {name}"
+                    f"[AutoRoundDiTLoader] Unexpected scales shape for {name}: "
+                    f"{tuple(sc.shape)} (expected (num_groups, {mod.out_features}))"
+                )
+            num_groups = sc.shape[0]
+            if num_groups <= 0 or mod.in_features % num_groups != 0:
+                raise ValueError(
+                    f"[AutoRoundDiTLoader] in_features={mod.in_features} is not divisible by num_groups={num_groups} on {name}"
                 )
 
             if mod.out_features % 8 != 0:
                 raise ValueError(
-                    f"[AutoRoundDiTLoader] out_features={mod.out_features} non divisibile per 8 su {name}"
+                    f"[AutoRoundDiTLoader] out_features={mod.out_features} is not divisible by 8 on {name}"
                 )
 
             group_size = mod.in_features // num_groups
             if group_size < 32 or group_size % 32 != 0:
                 raise ValueError(
-                    f"[AutoRoundDiTLoader] group_size={group_size} non supportata su {name} (atteso multiplo di 32 >= 32)"
+                    f"[AutoRoundDiTLoader] Unsupported group_size={group_size} on {name} (expected multiple of 32 >= 32)"
                 )
+
+            qzeros_key = f"{name}.qzeros"
+            if qzeros_key in sd:
+                qz = sd[qzeros_key]
+                expected_qz_shape = (num_groups, mod.out_features // 8)
+                if qz.dtype != torch.int32 or tuple(qz.shape) != expected_qz_shape:
+                    raise ValueError(
+                        f"[AutoRoundDiTLoader] Unexpected qzeros tensor for {name}: "
+                        f"dtype={qz.dtype}, shape={tuple(qz.shape)} (expected int32 {expected_qz_shape})"
+                    )
 
             qlinear = TritonW4A16Linear(
                 in_features=mod.in_features,
@@ -101,7 +127,7 @@ def load_autoround_base_model(model_path: str, model_name: str):
             )
             setattr(parent, attr, AutoRoundLinear(qlinear))
             w4_layers[name] = qlinear
-            if f"{name}.qzeros" not in sd:
+            if qzeros_key not in sd:
                 missing_qzeros.append(name)
         elif f"{name}.weight" in sd and sd[f"{name}.weight"].dtype == torch.int8:
             qlinear = HipW8A8Linear(
@@ -130,9 +156,9 @@ def load_autoround_base_model(model_path: str, model_name: str):
     if missing_qzeros:
         missing = [m for m in missing if not any(m == f"{n}.qlinear.qzeros" for n in missing_qzeros)]
     if missing:
-        print(f"[AutoRoundDiTLoader] Chiavi mancanti: {missing}")
+        print(f"[AutoRoundDiTLoader] Missing keys: {missing}")
     if unexpected:
-        print(f"[AutoRoundDiTLoader] Chiavi extra ignorate: {unexpected}")
+        print(f"[AutoRoundDiTLoader] Unexpected keys ignored: {unexpected}")
 
     del sd, proxy_sd, remapped_sd
     gc.collect()
@@ -151,8 +177,8 @@ def load_autoround_base_model(model_path: str, model_name: str):
             sc = sc.repeat(qlinear.out_features)
         elif sc.numel() != qlinear.out_features:
             raise ValueError(
-                f"[AutoRoundDiTLoader] weight_scale shape inattesa per {name}: "
-                f"{tuple(qlinear.weight_scale.shape)} (atteso 1 o {qlinear.out_features})"
+                f"[AutoRoundDiTLoader] Unexpected weight_scale shape for {name}: "
+                f"{tuple(qlinear.weight_scale.shape)} (expected 1 or {qlinear.out_features})"
             )
         qlinear.weight_scale = sc
         if qlinear.bias is not None:
@@ -166,6 +192,6 @@ def load_autoround_base_model(model_path: str, model_name: str):
         parts.append(f"{len(w4_layers)} W4A16 (Triton hybrid)")
     if w8_layers:
         parts.append(f"{len(w8_layers)} W8A8 (INT8 WMMA)")
-    mode_str = " + ".join(parts) if parts else "0 layer quantizzati"
-    print(f"[AutoRoundDiTLoader] Caricati {mode_str} da {model_name}")
+    mode_str = " + ".join(parts) if parts else "0 quantized layers"
+    print(f"[AutoRoundDiTLoader] Loaded {mode_str} from {model_name}")
     return base_model

@@ -123,6 +123,8 @@ class LoadImageJXL:
 
     def load_image(self, image):
         image_path = folder_paths.get_annotated_filepath(image)
+        if not _HAS_JXL and image_path.lower().endswith(".jxl"):
+            raise RuntimeError("pillow-jxl-plugin is not installed in ComfyUI's Python env.")
         with Image.open(image_path) as raw_img:
             img = ImageOps.exif_transpose(raw_img)
             if img.mode == "P" and "transparency" in img.info:
@@ -144,7 +146,8 @@ class LoadImageJXL:
         image_path = folder_paths.get_annotated_filepath(image)
         m = hashlib.sha256()
         with open(image_path, "rb") as f:
-            m.update(f.read())
+            for chunk in iter(lambda: f.read(65536), b""):
+                m.update(chunk)
         return m.digest().hex()
 
     @classmethod

@@ -1,3 +1,4 @@
+import copy
 import types
 import torch
 import torch.nn.functional as F
@@ -111,6 +112,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                     and input.ndim == 5
                     and input.size(2) == 1
                     and self.padding_mode == "zeros"
+                    and isinstance(self.padding, tuple)
                     and self.dilation[0] == 1
                     and self.kernel_size[0] == (self.temporal_padding * 2 + 1)
                 ):
@@ -172,6 +174,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                 if (
                     getattr(fsm, "_seedvr2d_enabled", True)
                     and memory_state == MemoryState.DISABLED
+                    and tuple(self.upscale_conv.kernel_size) == (1, 1, 1)
                     and source
                     and source[0].ndim == 5
                     and source[0].size(2) == 1
@@ -217,6 +220,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                 if (
                     getattr(fsm, "_seedvr2d_enabled", True)
                     and memory_state == MemoryState.DISABLED
+                    and tuple(self.upscale_conv.kernel_size) == (1, 1, 1)
                     and source
                     and source[0].ndim == 5
                     and source[0].size(2) == 1
@@ -244,7 +248,7 @@ class SeedVR2DVAE:
 
     RETURN_TYPES = ("VAE",)
     FUNCTION = "patch_vae"
-    CATEGORY = "loaders/AutoRound"
+    CATEGORY = "AutoRound"
 
     def patch_vae(self, vae, enabled: bool = True):
         try:
@@ -258,11 +262,27 @@ class SeedVR2DVAE:
             print(f"[SeedVR2DVAE] Not a SeedVR2 VAE ({type(fsm).__name__}); bypassing.")
             return (vae,)
 
-        fsm._seedvr2d_enabled = bool(enabled)
+        if not hasattr(fsm, "_seedvr2d_enabled"):
+            fsm._seedvr2d_enabled = False
         count = _patch_seedvr2_vae_module(fsm)
         if count:
             print(f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path (T=1 single + T>1 batched)")
-        return (vae,)
+
+        cloned = vae.clone() if hasattr(vae, "clone") else copy.copy(vae)
+        flag = bool(enabled)
+        for method_name in ("decode", "decode_tiled", "encode", "encode_tiled"):
+            orig_method = getattr(cloned, method_name, None)
+            if orig_method is not None:
+                def _scoped_call(*args, _orig=orig_method, _fsm=fsm, _flag=flag, **kwargs):
+                    prev = getattr(_fsm, "_seedvr2d_enabled", False)
+                    _fsm._seedvr2d_enabled = _flag
+                    try:
+                        return _orig(*args, **kwargs)
+                    finally:
+                        _fsm._seedvr2d_enabled = prev
+
+                setattr(cloned, method_name, _scoped_call)
+        return (cloned,)
 
 
 NODE_CLASS_MAPPINGS = {
