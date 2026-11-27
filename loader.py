@@ -134,6 +134,7 @@ def load_autoround_base_model(model_path: str, model_name: str):
                 in_features=mod.in_features,
                 out_features=mod.out_features,
                 bias=has_bias,
+                empty_init=True,
             )
             setattr(parent, attr, AutoRoundLinear(qlinear))
             w8_layers[name] = qlinear

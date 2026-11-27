@@ -35,11 +35,18 @@ def _re_quantize_qlinear(qlinear: torch.nn.Module, w_fp32: torch.Tensor):
         if hasattr(qlinear, "invalidate_caches"):
             qlinear.invalidate_caches()
     else:  # HipW8A8Linear
-        max_abs = w_dev.abs().amax(dim=1).clamp(min=1e-8)
-        sc = (max_abs / 127.0).to(torch.float32)
-        q_i8 = torch.clamp(torch.round(w_dev / sc[:, None]), -127, 127).to(torch.int8)
-        qlinear.weight.copy_(q_i8)
-        qlinear.weight_scale.copy_(sc.to(qlinear.weight_scale.dtype))
+        if qlinear.weight_scale.numel() == 1:
+            max_abs = w_dev.abs().amax().clamp(min=1e-8)
+            sc = (max_abs / 127.0).to(torch.float32)
+            q_i8 = torch.clamp(torch.round(w_dev / sc), -127, 127).to(torch.int8)
+            qlinear.weight.copy_(q_i8)
+            qlinear.weight_scale.copy_(sc.view_as(qlinear.weight_scale).to(qlinear.weight_scale.dtype))
+        else:
+            max_abs = w_dev.abs().amax(dim=1).clamp(min=1e-8)
+            sc = (max_abs / 127.0).to(torch.float32)
+            q_i8 = torch.clamp(torch.round(w_dev / sc[:, None]), -127, 127).to(torch.int8)
+            qlinear.weight.copy_(q_i8)
+            qlinear.weight_scale.copy_(sc.view_as(qlinear.weight_scale).to(qlinear.weight_scale.dtype))
 
 
 def _apply_comfy_patch_to_weight(w_fp32: torch.Tensor, patch_entry, key: str) -> torch.Tensor:

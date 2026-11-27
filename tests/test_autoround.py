@@ -101,6 +101,13 @@ class TestBackends(unittest.TestCase):
         out0 = layer(x0)
         self.assertEqual(out0.shape, (0, 32))
 
+        w8_meta = w8_mod.HipW8A8Linear(64, 32, bias=True, empty_init=True)
+        self.assertTrue(w8_meta.weight.is_meta)
+        self.assertTrue(w8_meta.weight_scale.is_meta)
+        self.assertTrue(w8_meta.bias.is_meta)
+        w8_real = w8_mod.HipW8A8Linear(64, 32, bias=False)
+        self.assertEqual(w8_real(x0).shape, (0, 32))
+
     def test_requantize_round_trip_w4_and_w8(self):
         torch.manual_seed(0)
         w = torch.randn((32, 64), dtype=torch.float32) * 0.2
@@ -116,6 +123,14 @@ class TestBackends(unittest.TestCase):
         w8_deq = w8.dequantize_weight().float()
         cos8 = F.cosine_similarity(w.flatten(), w8_deq.flatten(), dim=0).item()
         self.assertGreater(cos8, 0.999)
+
+        # Per-tensor (1,) weight_scale re-quantization
+        w8_scalar = w8_mod.HipW8A8Linear(64, 32, bias=False)
+        w8_scalar.weight_scale = torch.nn.Buffer(torch.ones((1,), dtype=torch.float32))
+        patcher_mod._re_quantize_qlinear(w8_scalar, w)
+        self.assertEqual(w8_scalar.weight_scale.shape, (1,))
+        cos8_s = F.cosine_similarity(w.flatten(), w8_scalar.dequantize_weight().float().flatten(), dim=0).item()
+        self.assertGreater(cos8_s, 0.99)
 
         x = torch.randn((4, 64), dtype=torch.bfloat16)
         y_w4 = w4(x)
@@ -213,6 +228,58 @@ class TestBackends(unittest.TestCase):
             F.cosine_similarity((residual + 0.5 * ref_w8).float().flatten(), out_res.float().flatten(), dim=0).item(),
             0.999,
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_w8a8_fused_and_fallback(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        prev_flag = w8_mod._USE_TRITON_W8A8
+        try:
+            for M, K, N, has_bias, per_channel in [
+                (1, 256, 128, True, True),
+                (4, 256, 128, False, False),
+                (16, 256, 128, True, True),
+                (37, 256, 128, True, True),
+                (512, 1024, 2048, True, True),
+                (128, 8192, 256, True, True),
+                (64, 12288, 256, False, True),
+            ]:
+                w8 = w8_mod.HipW8A8Linear(K, N, bias=has_bias).to(dev)
+                w8.weight.random_(-127, 127)
+                if per_channel:
+                    w8.weight_scale.copy_(torch.rand_like(w8.weight_scale) * 0.02 + 0.001)
+                else:
+                    w8.weight_scale = torch.nn.Buffer(torch.tensor([0.015], device=dev, dtype=torch.float32))
+                if has_bias:
+                    w8.bias.normal_(0, 0.01)
+
+                x = torch.randn((M, K), device=dev, dtype=torch.bfloat16) * 0.5
+                ref_fp = F.linear(x, w8.dequantize_weight(), w8.bias)
+
+                w8_mod._USE_TRITON_W8A8 = True
+                out_triton = w8(x)
+                w8_mod._USE_TRITON_W8A8 = False
+                out_hip = w8(x)
+
+                cos = F.cosine_similarity(ref_fp.float().flatten(), out_triton.float().flatten(), dim=0).item()
+                self.assertGreater(cos, 0.999, f"Fused W8A8 low cos for {(M, K, N)}")
+                max_diff = (out_triton.float() - out_hip.float()).abs().max().item()
+                self.assertLessEqual(max_diff, 1e-2, f"Fused vs _int_mm diff {max_diff} for {(M, K, N)}")
+
+            # K=8192 single-pass forward_situ
+            w8_s = w8_mod.HipW8A8Linear(8192, 256, bias=True).to(dev)
+            w8_s.weight.random_(-127, 127)
+            w8_s.weight_scale.copy_(torch.rand_like(w8_s.weight_scale) * 0.02 + 0.001)
+            w8_s.bias.normal_(0, 0.01)
+            x_2k = torch.randn((128, 16384), device=dev, dtype=torch.bfloat16) * 0.5
+            h, g = x_2k.float().chunk(2, dim=-1)
+            act_ref = ((4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)) * (25.0 * torch.tanh(h / 25.0))).to(torch.bfloat16)
+            ref_s = F.linear(act_ref, w8_s.dequantize_weight(), w8_s.bias)
+            w8_mod._USE_TRITON_W8A8 = True
+            got_s = w8_s.forward_situ(x_2k)
+            self.assertGreater(F.cosine_similarity(ref_s.float().flatten(), got_s.float().flatten(), dim=0).item(), 0.999)
+        finally:
+            w8_mod._USE_TRITON_W8A8 = prev_flag
 
 
 class _TinyQuantModel(torch.nn.Module):

@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import types
 import torch
 import torch.nn.functional as F
@@ -73,8 +74,12 @@ def main():
         ("Small-M Decode", 4, 3072, 3072),
         ("Small-M Decode", 16, 3072, 3072),
         ("Small-M Large-N", 1, 6144, 16384),
+        ("Anima adaLN", 1, 2048, 6144),
         ("Cond / Text", 256, 3072, 3072),
         ("DiT Medium", 1024, 3072, 3072),
+        ("Anima SpatialC", 2048, 2048, 8192),
+        ("Anima MLP Up", 4096, 2048, 8192),
+        ("Anima MLP Down", 4096, 8192, 2048),
         ("Krea2 Attn Q/O", 4000, 6144, 6144),
         ("MOSS FFN Down", 4096, 8192, 3072),
         ("Large MLP Down", 4096, 12288, 3072),
@@ -103,6 +108,8 @@ def main():
         print(f"  W8: {t_w8:7.3f} ms | {tf8:6.2f} TFLOPS | {bw8:6.1f} GB/s | max_err={err8:.4f} | cos={cos8:.5f}", flush=True)
         del x, w4, w8, ref_w4, ref_w8, out_w4, out_w8
         torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+        time.sleep(0.05)
 
     print("\n=== SYM_ZP=True vs SYM_ZP=False ===", flush=True)
     for M, K, N in [(256, 3072, 3072), (4000, 6144, 6144)]:
@@ -114,6 +121,8 @@ def main():
         print(f"M={M:4d}, K={K:4d}, N={N:4d} -> SYM={t_sym:7.3f} ms | ASYM={t_asym:7.3f} ms ({t_asym / t_sym:.2f}x)", flush=True)
         del x, w4_sym, w4_asym
         torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+        time.sleep(0.05)
 
     print("\n=== MOSS situ -> Linear (M=4096, K=8192, N=3072) ===", flush=True)
     M, K, N = 4096, 8192, 3072
