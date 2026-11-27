@@ -1,8 +1,12 @@
 from .anima import apply_anima_spatial_cache
+from .moss import apply_moss_spatial_cache
+from .krea2 import apply_krea2_spatial_cache
+
+_CACHE_BACKENDS = (apply_anima_spatial_cache, apply_moss_spatial_cache, apply_krea2_spatial_cache)
 
 
 class AutoRoundSpatialCache:
-    DESCRIPTION = "Accelerates Anima DiT inference by skipping low-velocity spatial tokens in middle blocks and forecasting skipped tokens with damped 1st-order Spatial TaylorSeer."
+    DESCRIPTION = "Accelerates Anima, MOSS Image, and Krea2 DiT inference by skipping low-velocity spatial image tokens in middle blocks and forecasting skipped tokens with damped 1st-order Spatial TaylorSeer."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -119,22 +123,23 @@ class AutoRoundSpatialCache:
         taylor_decay=0.5,
     ):
         m = model.clone()
-        if not apply_anima_spatial_cache(
-            m,
-            threshold=threshold,
-            min_ratio=min_ratio,
-            max_ratio=max_ratio,
-            warmup_steps=warmup_steps,
-            skip_first_blocks=skip_first_blocks,
-            skip_last_blocks=skip_last_blocks,
-            final_step_full=final_step_full,
-            taylor_scale=taylor_scale,
-            taylor_decay=taylor_decay,
-        ):
-            dm_name = type(m.model.diffusion_model).__name__
-            print(f"[AutoRoundSpatialCache] Architecture not supported or caching disabled ({dm_name}); bypassing.")
-            return (model,)
-        return (m,)
+        for backend_fn in _CACHE_BACKENDS:
+            if backend_fn(
+                m,
+                threshold=threshold,
+                min_ratio=min_ratio,
+                max_ratio=max_ratio,
+                warmup_steps=warmup_steps,
+                skip_first_blocks=skip_first_blocks,
+                skip_last_blocks=skip_last_blocks,
+                final_step_full=final_step_full,
+                taylor_scale=taylor_scale,
+                taylor_decay=taylor_decay,
+            ):
+                return (m,)
+        dm_name = type(m.model.diffusion_model).__name__
+        print(f"[AutoRoundSpatialCache] Architecture not supported or caching disabled ({dm_name}); bypassing.")
+        return (model,)
 
 
 NODE_CLASS_MAPPINGS = {
@@ -142,5 +147,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "AutoRoundSpatialCache": "AutoRound Spatial Cache (Anima)",
+    "AutoRoundSpatialCache": "AutoRound Spatial Cache (Anima / MOSS / Krea2)",
 }

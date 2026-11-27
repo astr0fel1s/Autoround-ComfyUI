@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import optimized_attention_masked
+from ..block_patch import install_block_patch
 from .common import align_batch, apply_nag_blend, register_nag_hooks
 
 
@@ -106,11 +107,10 @@ def apply_krea2_nag(
 
     num_blocks = len(dm.blocks)
     for idx, block in enumerate(dm.blocks):
-        orig_forward = getattr(block.forward, "_autoround_nag_orig", block.forward)
         is_last = idx == (num_blocks - 1)
 
-        def _make_patched_block(blk, orig_fn, is_last_block):
-            def _patched_block(x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options=None, **kwargs):
+        def _make_patched_block(blk, is_last_block):
+            def _patched_block(orig_fn, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options=None, **kwargs):
                 if transformer_options is None:
                     transformer_options = {}
                 if not state["active"] or state["txt_neg"] is None:
@@ -123,7 +123,7 @@ def apply_krea2_nag(
 
                 B, L, _ = x.shape
                 pos_txt_len = state["pos_txt_len"]
-                img_len = state["img_len"]
+                img_len = transformer_options.get("_autoround_active_img_len", state["img_len"])
                 img_start = pos_txt_len
                 img_end = pos_txt_len + img_len
                 if img_end > L:
@@ -283,12 +283,14 @@ def apply_krea2_nag(
                 x = x + postgate * blk.mlp((1 + postscale) * blk.postnorm(x) + postshift)
                 return x
 
-            _patched_block._autoround_nag_orig = orig_fn
             return _patched_block
 
-        model_patcher.add_object_patch(
+        install_block_patch(
+            model_patcher,
             f"diffusion_model.blocks.{idx}.forward",
-            _make_patched_block(block, orig_forward, is_last),
+            block.forward,
+            "nag",
+            _make_patched_block(block, is_last),
         )
 
     return True

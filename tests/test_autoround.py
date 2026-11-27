@@ -55,6 +55,10 @@ nag_krea2 = importlib.import_module(f"{_PKG_NAME}.nag.krea2")
 nag_moss = importlib.import_module(f"{_PKG_NAME}.nag.moss")
 spatial_init = importlib.import_module(f"{_PKG_NAME}.spatial_cache")
 spatial_anima = importlib.import_module(f"{_PKG_NAME}.spatial_cache.anima")
+spatial_common = importlib.import_module(f"{_PKG_NAME}.spatial_cache.common")
+spatial_moss = importlib.import_module(f"{_PKG_NAME}.spatial_cache.moss")
+spatial_krea2 = importlib.import_module(f"{_PKG_NAME}.spatial_cache.krea2")
+block_patch_mod = importlib.import_module(f"{_PKG_NAME}.block_patch")
 higs_mod = importlib.import_module(f"{_PKG_NAME}.guidance.higs")
 dype_mod = importlib.import_module(f"{_PKG_NAME}.guidance.dype")
 seedvr_mod = importlib.import_module(f"{_PKG_NAME}.seedvr2d")
@@ -731,6 +735,365 @@ class TestNAG(unittest.TestCase):
         z_neg_opp = -torch.ones((1, 4, 8), dtype=torch.float32)
         out_opp = nag_common.apply_nag_blend(z_pos, z_neg_opp, scale=3.0, tau=2.0, alpha=1.0, cfg_zero_star=True)
         self.assertTrue(torch.allclose(out_opp, torch.full_like(out_opp, 2.0), atol=1e-5))
+
+    def test_block_patch_order_independent_and_moss_krea2_composition(self):
+        # Verify both Cache->NAG and NAG->Cache compose outer Cache / inner NAG without clobbering
+        for order in ("cache_then_nag", "nag_then_cache"):
+            calls = []
+
+            class _SlotPatcher:
+                def __init__(self):
+                    self.object_patches = {}
+
+                def add_object_patch(self, key, fn):
+                    self.object_patches[key] = fn
+
+            mp = _SlotPatcher()
+
+            def base_fn(x, transformer_options=None):
+                calls.append(("base", x.shape[1]))
+                return x + 1.0
+
+            def cache_fn(inner, x, transformer_options=None):
+                calls.append(("cache", x.shape[1]))
+                x_sub = x[:, :32]
+                to = transformer_options if transformer_options is not None else {}
+                to["_autoround_active_img_len"] = 32
+                try:
+                    out_sub = inner(x_sub, transformer_options=to)
+                finally:
+                    to.pop("_autoround_active_img_len", None)
+                return torch.cat((out_sub, x[:, 32:]), dim=1)
+
+            def nag_fn(inner, x, transformer_options=None):
+                calls.append(("nag", transformer_options.get("_autoround_active_img_len")))
+                return inner(x, transformer_options=transformer_options)
+
+            if order == "cache_then_nag":
+                block_patch_mod.install_block_patch(mp, "k", base_fn, "cache", cache_fn)
+                block_patch_mod.install_block_patch(mp, "k", base_fn, "nag", nag_fn)
+            else:
+                block_patch_mod.install_block_patch(mp, "k", base_fn, "nag", nag_fn)
+                block_patch_mod.install_block_patch(mp, "k", base_fn, "cache", cache_fn)
+
+            to = {}
+            out = mp.object_patches["k"](torch.zeros((1, 64, 8)), transformer_options=to)
+            self.assertEqual(out.shape, (1, 64, 8))
+            self.assertEqual(calls, [("cache", 64), ("nag", 32), ("base", 32)])
+            self.assertNotIn("_autoround_active_img_len", to)
+
+    def test_moss_spatial_cache_inplace_residual_and_taylorseer(self):
+        class _MossInplaceLayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = torch.nn.ModuleDict()
+                self.q_norm = torch.nn.Identity()
+                self.k_norm = torch.nn.Identity()
+                self.step_val = 0.0
+
+            def forward(self, x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+                # Mirror MOSS gated_residual in-place mutation on x
+                x.add_(self.step_val)
+                return x
+
+        class _MossCacheDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 1
+                self.text_embedder = SimpleNamespace()
+                self.rope = lambda *a, **kw: None
+                self.shared_block_modulation = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([_MossInplaceLayer() for _ in range(3)])
+                self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+            def forward(self, x, t, context, transformer_options=None, **kwargs):
+                B, C, H, W = x.shape
+                seq = torch.cat((x.reshape(B, H * W, C), context), dim=1)
+                return self.layers[1](seq, None, None, transformer_options=transformer_options)
+
+        dm = _MossCacheDM()
+        mp = _DummyAnimaPatcher(dm)
+        ok = spatial_moss.apply_moss_spatial_cache(
+            mp,
+            threshold=0.1,
+            min_ratio=0.5,
+            max_ratio=0.5,
+            warmup_steps=2,
+            skip_first_blocks=1,
+            skip_last_blocks=1,
+            final_step_full=False,
+            taylor_scale=0.5,
+            taylor_decay=0.5,
+        )
+        self.assertTrue(ok)
+        app_w = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_spatial_cache"][0]
+        dm_w = mp.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL]["autoround_spatial_cache"][0]
+
+        def run_step(x_img, sigma, val):
+            dm.layers[1].step_val = val
+            ctx = torch.zeros((1, 4, 16))
+            return app_w(
+                lambda x_, t_, *a, **kw: dm_w(
+                    lambda xx, tt, context, **k2: dm(xx, tt, context, **k2),
+                    x_,
+                    t_,
+                    context=ctx,
+                    transformer_options=kw.get("transformer_options", {}),
+                ),
+                x_img,
+                torch.tensor([sigma]),
+                transformer_options={"cond_or_uncond": [0]},
+            )
+
+        x0 = torch.zeros((1, 16, 8, 8))
+        out0 = run_step(x0, 1.0, 1.0)
+        self.assertTrue(torch.allclose(out0[:, :64], torch.full((1, 64, 16), 1.0)))
+        out1 = run_step(x0, 0.8, 2.0)
+        self.assertTrue(torch.allclose(out1[:, :64], torch.full((1, 64, 16), 2.0)))
+
+        x2 = x0.clone()
+        x2[:, :, :4, :] = 10.0
+        out2 = run_step(x2, 0.6, 3.0)
+        bstate = app_w._state["branches"][(0,)]
+        act2 = bstate["active_idx"]
+        cold2 = torch.tensor([i for i in range(64) if i not in set(act2.tolist())], dtype=torch.long)
+        x2_flat = x2.reshape(1, 64, 16)
+        self.assertTrue(torch.allclose(out2[:, act2], x2_flat[:, act2] + 3.0, atol=1e-5))
+        self.assertTrue(torch.allclose(out2[:, cold2], x2_flat[:, cold2] + 2.25, atol=1e-5))
+
+    def test_moss_nag_regional_masks_and_sparse_query_slicing(self):
+        # 1. Spatial mask builder for ConditioningSetMask + ConditioningSetArea
+        m_mask = torch.zeros((1, 8, 8))
+        m_mask[:, :2, :] = 1.0  # 16 of 64 tokens active
+        sm1 = nag_common.build_nag_spatial_mask({"mask": m_mask, "mask_strength": 0.8}, 8, 8, torch.device("cpu"))
+        self.assertEqual(sm1.shape, (1, 64, 1))
+        self.assertAlmostEqual(float(sm1[0, 0, 0]), 0.8, places=5)
+        self.assertEqual(float(sm1[0, 32, 0]), 0.0)
+
+        sm_area = nag_common.build_nag_spatial_mask({"area": ("percentage", 0.5, 0.5, 0.0, 0.0), "strength": 1.0}, 8, 8, torch.device("cpu"))
+        self.assertEqual(int((sm_area > 0).sum().item()), 16)
+
+        # 2. End-to-end MOSS NAG with 2 combined regional negatives + sparse query check
+        class _MossNagLayer(torch.nn.Module):
+            def __init__(self, dim=16, heads=2):
+                super().__init__()
+                self.num_heads = heads
+                self.fused_qkv = False
+                self.comfy_attention = None
+                self.norm1 = comfy.ops.disable_weight_init.RMSNorm(dim, eps=1e-6)
+                self.norm2 = comfy.ops.disable_weight_init.RMSNorm(dim, eps=1e-6)
+                self.q_norm = comfy.ops.disable_weight_init.RMSNorm(dim // heads, eps=1e-6)
+                self.k_norm = comfy.ops.disable_weight_init.RMSNorm(dim // heads, eps=1e-6)
+                self.proj = torch.nn.ModuleDict({
+                    "q": torch.nn.Linear(dim, dim, bias=False),
+                    "k": torch.nn.Linear(dim, dim, bias=False),
+                    "v": torch.nn.Linear(dim, dim, bias=False),
+                    "o": torch.nn.Linear(dim, dim, bias=False),
+                    "ffn_up_gate": torch.nn.Linear(dim, 2 * dim, bias=False),
+                    "ffn_down": torch.nn.Linear(dim, dim, bias=False),
+                })
+
+            def forward(self, x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+                return x
+
+        class _MossNagDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 1
+                self.text_embedder = lambda ctx, pe, to, tm: ctx
+                self.rope = lambda h, w, tlen, dev, to, **kw: torch.ones((1, max(tlen, 1), 2, 4, 2, 2), device=dev)
+                self.shared_block_modulation = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([_MossNagLayer()])
+                self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+        dm = _MossNagDM()
+        mp = _DummyAnimaPatcher(dm)
+        neg1 = (torch.ones((1, 5, 16)), {"mask": m_mask, "mask_strength": 1.0})
+        m_mask2 = torch.zeros((1, 8, 8))
+        m_mask2[:, 6:, :] = 1.0
+        neg2 = (torch.full((1, 3, 16), -1.0), {"mask": m_mask2, "mask_strength": 1.0})
+
+        ok = nag_moss.apply_moss_nag(mp, [neg1, neg2], nag_scale=3.5, nag_tau=2.5, nag_alpha=0.5, start_percent=0.0, end_percent=1.0)
+        self.assertTrue(ok)
+
+        seen_q_lens = []
+        orig_opt_attn = nag_moss.optimized_attention
+
+        def _spy_opt_attn(q, k, v, heads, mask=None, transformer_options=None, preferred_attention=None):
+            qt = q.tensor if hasattr(q, "tensor") else q
+            seen_q_lens.append(qt.shape[1])
+            return qt
+
+        nag_moss.optimized_attention = _spy_opt_attn
+        try:
+            app_w = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_nag"][0]
+            dm_w = mp.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL]["autoround_nag"][0]
+            mod = [torch.zeros((1, 1, 16)) for _ in range(6)]
+            pe = torch.ones((1, 68, 2, 4, 2, 2))
+            x_seq = torch.randn((1, 68, 16))
+
+            def _exec_dm(x_in, t_in, context, transformer_options=None, **kw):
+                return mp.object_patches["diffusion_model.layers.0.forward"](x_seq, mod, pe, transformer_options=transformer_options)
+
+            app_w(
+                lambda x_, t_, *_a, **kw: dm_w(_exec_dm, x_, t_, context=torch.zeros((1, 4, 16)), transformer_options=kw.get("transformer_options", {})),
+                torch.zeros((1, 16, 8, 8)),
+                torch.tensor([1.0]),
+                transformer_options={},
+            )
+            # First call is full pos (68), next two are sparse neg_img queries (16 each, NOT 64!)
+            self.assertEqual(seen_q_lens, [68, 16, 16])
+        finally:
+            nag_moss.optimized_attention = orig_opt_attn
+
+    def test_moss_nag_context_attention_bias_preservation(self):
+        # pos_txt_len=7, neg_len=5, active_img_len=16, ref_len=4 -> total cols = 16 + 7 + 4 = 27 -> neg cols = 16 + 5 + 4 = 25
+        pos_mask = torch.zeros((1, 1, 1, 27))
+        pos_mask[..., :16] = 1.5
+        pos_mask[..., 16:23] = -2.0
+        pos_mask[..., 23:] = 3.5
+        neg_bias = torch.full((1, 5), -9.0)
+        built = nag_moss._build_neg_img_mask(
+            pos_mask,
+            neg_bias,
+            active_img_len=16,
+            pos_txt_len=7,
+            neg_len=5,
+            ref_len=4,
+            B=1,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        self.assertEqual(built.shape, (1, 1, 1, 25))
+        self.assertTrue(torch.allclose(built[..., :16], torch.full((1, 1, 1, 16), 1.5)))
+        self.assertTrue(torch.allclose(built[..., 16:21], torch.full((1, 1, 1, 5), -9.0)))
+        self.assertTrue(torch.allclose(built[..., 21:], torch.full((1, 1, 1, 4), 3.5)))
+
+    def test_spatial_cache_max_dilated_velocity_score(self):
+        # 1-token spike and 2x2 spike on 8x8 grid: halo stays > 1.0 and mean == 1.0
+        vel = torch.zeros((8, 8), dtype=torch.float32)
+        vel[3, 3] = 10.0
+        vel_norm = vel.view(-1) / vel.mean().clamp(min=1e-6)
+        score = spatial_common.compute_spatial_velocity_score(vel_norm, 8, 8).view(8, 8)
+        self.assertAlmostEqual(float(score.mean().item()), 1.0, places=5)
+        self.assertTrue(torch.all(score[2:5, 2:5] > 1.0))
+        avg_peak = float(F.avg_pool2d(vel_norm.view(1, 1, 8, 8), 3, 1, 1)[0, 0, 3, 3].item())
+        self.assertGreater(float(score[3, 3].item()), avg_peak)
+
+        vel2 = torch.zeros((8, 8), dtype=torch.float32)
+        vel2[2:4, 2:4] = 5.0
+        vel2_norm = vel2.view(-1) / vel2.mean().clamp(min=1e-6)
+        score2 = spatial_common.compute_spatial_velocity_score(vel2_norm, 8, 8).view(8, 8)
+        self.assertAlmostEqual(float(score2.mean().item()), 1.0, places=5)
+        self.assertTrue(torch.all(score2[1:5, 1:5] > 1.0))
+
+    def test_spatial_cache_nag_transition_forces_refresh_both_orders(self):
+        class _MossComboLayer(torch.nn.Module):
+            def __init__(self, dim=16, heads=2):
+                super().__init__()
+                self.num_heads = heads
+                self.fused_qkv = False
+                self.comfy_attention = None
+                self.norm1 = comfy.ops.disable_weight_init.RMSNorm(dim, eps=1e-6)
+                self.norm2 = comfy.ops.disable_weight_init.RMSNorm(dim, eps=1e-6)
+                self.q_norm = comfy.ops.disable_weight_init.RMSNorm(dim // heads, eps=1e-6)
+                self.k_norm = comfy.ops.disable_weight_init.RMSNorm(dim // heads, eps=1e-6)
+                self.proj = torch.nn.ModuleDict({
+                    "q": torch.nn.Linear(dim, dim, bias=False),
+                    "k": torch.nn.Linear(dim, dim, bias=False),
+                    "v": torch.nn.Linear(dim, dim, bias=False),
+                    "o": torch.nn.Linear(dim, dim, bias=False),
+                    "ffn_up_gate": torch.nn.Linear(dim, 2 * dim, bias=False),
+                    "ffn_down": torch.nn.Linear(dim, dim, bias=False),
+                })
+
+            def forward(self, x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+                return x + 0.1
+
+        class _MossComboDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 1
+                self.text_embedder = lambda ctx, pe, to, tm: ctx
+                self.rope = lambda h, w, tlen, dev, to, **kw: torch.ones((1, max(tlen, 1), 2, 4, 2, 2), device=dev)
+                self.shared_block_modulation = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([_MossComboLayer() for _ in range(3)])
+                self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+        orig_opt_attn = nag_moss.optimized_attention
+        nag_moss.optimized_attention = lambda q, k, v, heads, **kw: (q.tensor if hasattr(q, "tensor") else q)
+        try:
+            for order in ("nag_then_cache", "cache_then_nag"):
+                dm = _MossComboDM()
+                mp = _DummyAnimaPatcher(dm)
+                neg = [(torch.ones((1, 4, 16)), {})]
+                if order == "nag_then_cache":
+                    nag_moss.apply_moss_nag(mp, neg, 3.5, 2.5, 0.5, start_percent=0.0, end_percent=0.5)
+                    spatial_moss.apply_moss_spatial_cache(
+                        mp, threshold=0.1, min_ratio=0.5, max_ratio=0.5, warmup_steps=2,
+                        skip_first_blocks=1, skip_last_blocks=1, final_step_full=False,
+                    )
+                else:
+                    spatial_moss.apply_moss_spatial_cache(
+                        mp, threshold=0.1, min_ratio=0.5, max_ratio=0.5, warmup_steps=2,
+                        skip_first_blocks=1, skip_last_blocks=1, final_step_full=False,
+                    )
+                    nag_moss.apply_moss_nag(mp, neg, 3.5, 2.5, 0.5, start_percent=0.0, end_percent=0.5)
+
+                app_wrappers = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]
+                dm_wrappers = mp.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL]
+                cache_app = app_wrappers["autoround_spatial_cache"][0]
+                nag_app = app_wrappers["autoround_nag"][0]
+                cache_dm = dm_wrappers["autoround_spatial_cache"][0]
+                nag_dm = dm_wrappers["autoround_nag"][0]
+
+                mod = [torch.zeros((1, 1, 16)) for _ in range(6)]
+                pe = torch.ones((1, 68, 2, 4, 2, 2))
+                ctx = torch.zeros((1, 4, 16))
+
+                def run_combo(x_img, sigma):
+                    to = {"cond_or_uncond": [0]}
+
+                    def _dm_inner(xx, tt, context, transformer_options=None, **kw):
+                        seq = torch.cat((xx.reshape(1, 64, 16), context), dim=1)
+                        return mp.object_patches["diffusion_model.layers.1.forward"](
+                            seq, mod, pe, transformer_options=transformer_options
+                        )
+
+                    def _dm_chain(xx, tt, _cc=None, _ca=None, _ctrl=None, transformer_options=None, **kw):
+                        opts = transformer_options if transformer_options is not None else {}
+                        if order == "nag_then_cache":
+                            return cache_dm(lambda x1, t1, **k1: nag_dm(_dm_inner, x1, t1, **k1), xx, tt, context=ctx, transformer_options=opts)
+                        return nag_dm(lambda x1, t1, **k1: cache_dm(_dm_inner, x1, t1, **k1), xx, tt, context=ctx, transformer_options=opts)
+
+                    if order == "nag_then_cache":
+                        out = cache_app(lambda x1, t1, *a, **k1: nag_app(_dm_chain, x1, t1, *a, **k1), x_img, torch.tensor([sigma]), transformer_options=to)
+                    else:
+                        out = nag_app(lambda x1, t1, *a, **k1: cache_app(_dm_chain, x1, t1, *a, **k1), x_img, torch.tensor([sigma]), transformer_options=to)
+                    self.assertNotIn("_autoround_nag_active", to)
+                    return out
+
+                x0 = torch.zeros((1, 16, 8, 8))
+                run_combo(x0, 1.0)
+                run_combo(x0, 0.8)
+                bstate = cache_app._state["branches"][(0,)]
+                self.assertTrue(bstate["last_nag_active"])
+                self.assertIn(1, bstate["d_delta_cache"])
+
+                x2 = x0.clone()
+                x2[:, :, :4, :] = 10.0
+                run_combo(x2, 0.6)
+                self.assertIsNotNone(bstate["active_idx"])
+
+                # Flip NAG True -> False (sigma=0.05 < end_sigma): forces full refresh & clears d_delta_cache
+                x3 = x2.clone()
+                x3[:, :, :4, :] = 20.0
+                run_combo(x3, 0.05)
+                self.assertFalse(bstate["last_nag_active"])
+                self.assertIsNone(bstate["active_idx"])
+                self.assertEqual(bstate["d_delta_cache"], {})
+        finally:
+            nag_moss.optimized_attention = orig_opt_attn
 
 
 class TestDyPE(unittest.TestCase):
