@@ -2,12 +2,19 @@ import os
 import torch
 import triton
 import triton.language as tl
-import comfy.model_management
 
 try:
-    from .w8a8_hip import _quant_row_int8_single_pass_kernel
+    from .w8a8_hip import (
+        _quant_row_int8_single_pass_kernel,
+        _quant_row_int8_two_pass_kernel,
+        quantize_situ_int8,
+    )
 except ImportError:
-    from backends.w8a8_hip import _quant_row_int8_single_pass_kernel
+    from backends.w8a8_hip import (
+        _quant_row_int8_single_pass_kernel,
+        _quant_row_int8_two_pass_kernel,
+        quantize_situ_int8,
+    )
 
 _ENABLE_W4A8 = os.environ.get("AUTOROUND_W4A8", "1").strip().lower() not in (
     "0",
@@ -116,12 +123,20 @@ def _prune_w4a16_configs(configs, named_args, **kwargs):
     group_size = values.get("GROUP_SIZE", 128)
     m = values.get("M_BUCKET", values.get("M", 64))
 
-    pruned = [
+    valid = [
         c for c in configs
         if c.kwargs["BLOCK_K"] <= group_size
         and (group_size % c.kwargs["BLOCK_K"] == 0)
-        and (group_size < 64 or c.kwargs["BLOCK_K"] >= 64)
     ]
+    if not valid:
+        raise ValueError(f"No valid W4A16 Triton config for group_size={group_size}")
+
+    if group_size >= 64:
+        large_k = [c for c in valid if c.kwargs["BLOCK_K"] >= 64]
+        pruned = large_k or valid
+    else:
+        pruned = valid
+
     if m <= 32:
         small_m = [c for c in pruned if c.kwargs["BLOCK_M"] <= 32]
         if small_m:
@@ -131,7 +146,7 @@ def _prune_w4a16_configs(configs, named_args, **kwargs):
         if large_m:
             pruned = large_m
 
-    return pruned or configs[:1]
+    return pruned
 
 
 def _prune_w4a8_configs(configs, named_args, **kwargs):
@@ -142,12 +157,14 @@ def _prune_w4a8_configs(configs, named_args, **kwargs):
         if c.kwargs["BLOCK_K"] <= group_size
         and (group_size % c.kwargs["BLOCK_K"] == 0)
     ]
-    return pruned or configs[:1]
+    if not pruned:
+        raise ValueError(f"No valid W4A8 Triton config for group_size={group_size}")
+    return pruned
 
 
 @triton.autotune(
     configs=_build_w4a16_configs(),
-    key=["M_BUCKET", "N", "K", "GROUP_SIZE"],
+    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP"],
     prune_configs_by={"early_config_prune": _prune_w4a16_configs},
 )
 @triton.jit
@@ -157,7 +174,7 @@ def _w4a16_gemm_kernel(
     stride_am, stride_ak, stride_qwk, stride_qwn,
     stride_qzg, stride_qzn, stride_sg, stride_sn,
     stride_cm, stride_cn,
-    GROUP_SIZE: tl.constexpr, HAS_BIAS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr, HAS_BIAS: tl.constexpr, SYM_ZP: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -192,10 +209,12 @@ def _w4a16_gemm_kernel(
 
         group_idx = k_start // GROUP_SIZE
         scale = tl.load(scales_ptr + group_idx * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0)
-        qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
-        zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
-
-        w = (w_int - zp[None, :]).to(tl.bfloat16) * scale.to(tl.bfloat16)[None, :]
+        if SYM_ZP:
+            w = (w_int - 8).to(tl.bfloat16) * scale.to(tl.bfloat16)[None, :]
+        else:
+            qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+            zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+            w = (w_int - zp[None, :]).to(tl.bfloat16) * scale.to(tl.bfloat16)[None, :]
         acc = tl.dot(a, w, acc)
         a_ptrs += BLOCK_K * stride_ak
 
@@ -208,7 +227,7 @@ def _w4a16_gemm_kernel(
 
 @triton.autotune(
     configs=_build_w4a8_configs(),
-    key=["M_BUCKET", "N", "K", "GROUP_SIZE"],
+    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP"],
     prune_configs_by={"early_config_prune": _prune_w4a8_configs},
 )
 @triton.jit
@@ -218,7 +237,7 @@ def _w4a8_gemm_kernel(
     stride_am, stride_ak, stride_qwk, stride_qwn,
     stride_qzg, stride_qzn, stride_sg, stride_sn,
     stride_cm, stride_cn,
-    GROUP_SIZE: tl.constexpr, HAS_BIAS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr, HAS_BIAS: tl.constexpr, SYM_ZP: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -242,8 +261,9 @@ def _w4a8_gemm_kernel(
     acc_f32 = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     for group_idx in range(0, tl.cdiv(K, GROUP_SIZE)):
-        qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
-        zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+        if not SYM_ZP:
+            qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+            zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
 
         acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
         for sub in tl.static_range(GROUP_SIZE // BLOCK_K):
@@ -255,7 +275,10 @@ def _w4a8_gemm_kernel(
             qw_ptrs = qw_ptr + (cur_k[:, None] // 8) * stride_qwk + offs_n[None, :] * stride_qwn
             qw = tl.load(qw_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0)
             w_int = (qw >> (((cur_k % 8) * 4)[:, None])) & 0xF
-            w_i8 = (w_int - zp[None, :]).to(tl.int8)
+            if SYM_ZP:
+                w_i8 = (w_int - 8).to(tl.int8)
+            else:
+                w_i8 = (w_int - zp[None, :]).to(tl.int8)
 
             acc_g = tl.dot(a_i8, w_i8, acc_g)
             a_ptrs += BLOCK_K * stride_ak
@@ -274,6 +297,53 @@ def _w4a8_gemm_kernel(
 
 
 @triton.jit
+def _w4a16_splitk_kernel(
+    a_ptr, qw_ptr, qz_ptr, scales_ptr, partial_ptr,
+    N, K,
+    stride_ak, stride_qwk, stride_qwn,
+    stride_qzg, stride_qzn, stride_sg, stride_sn,
+    stride_ps, stride_pn,
+    GROUP_SIZE: tl.constexpr, SYM_ZP: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    n_mask = offs_n < N
+
+    num_groups = tl.cdiv(K, GROUP_SIZE)
+    groups_per_split = tl.cdiv(num_groups, SPLIT_K)
+    g_start = pid_k * groups_per_split
+    g_end = tl.maximum(g_start, tl.minimum(g_start + groups_per_split, num_groups))
+
+    acc_vec = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if g_start < g_end:
+        for group_idx in range(g_start, g_end):
+            scale = tl.load(scales_ptr + group_idx * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
+            if not SYM_ZP:
+                qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+                zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+
+            for sub in tl.static_range(GROUP_SIZE // BLOCK_K):
+                cur_k = group_idx * GROUP_SIZE + sub * BLOCK_K + offs_k
+                k_mask = cur_k < K
+                a_k = tl.load(a_ptr + cur_k * stride_ak, mask=k_mask, other=0.0).to(tl.float32)
+                qw_ptrs = qw_ptr + (cur_k[:, None] // 8) * stride_qwk + offs_n[None, :] * stride_qwn
+                qw = tl.load(qw_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0)
+                w_int = (qw >> (((cur_k % 8) * 4)[:, None])) & 0xF
+                if SYM_ZP:
+                    w_f = (w_int - 8).to(tl.float32) * scale[None, :]
+                else:
+                    w_f = (w_int - zp[None, :]).to(tl.float32) * scale[None, :]
+                acc_vec += tl.sum(a_k[:, None] * w_f, axis=0)
+
+    p_ptrs = partial_ptr + pid_k * stride_ps + offs_n * stride_pn
+    tl.store(p_ptrs, acc_vec, mask=n_mask)
+
+
+@triton.jit
 def _dequant_w4_to_kn_kernel(
     qw_ptr, qz_ptr, sc_ptr, out_ptr,
     K, N,
@@ -284,6 +354,7 @@ def _dequant_w4_to_kn_kernel(
     GROUP_SIZE: tl.constexpr,
     BLOCK_K8: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    SYM_ZP: tl.constexpr = False,
 ):
     pid_k8 = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -298,12 +369,16 @@ def _dequant_w4_to_kn_kernel(
 
     group_idx = (offs_k8 * 8) // GROUP_SIZE
     sc = tl.load(sc_ptr + group_idx[:, None] * stride_sg + offs_n[None, :] * stride_sn, mask=mask, other=0.0).to(tl.bfloat16)
-    qz = tl.load(qz_ptr + group_idx[:, None] * stride_qzg + (offs_n[None, :] // 8) * stride_qzn, mask=mask, other=0)
-    zp = (((qz >> ((offs_n[None, :] % 8) * 4)) & 0xF) + 1) & 0xF
+    if not SYM_ZP:
+        qz = tl.load(qz_ptr + group_idx[:, None] * stride_qzg + (offs_n[None, :] // 8) * stride_qzn, mask=mask, other=0)
+        zp = (((qz >> ((offs_n[None, :] % 8) * 4)) & 0xF) + 1) & 0xF
 
     for bit_idx in tl.static_range(8):
         w_int = (qw >> (bit_idx * 4)) & 0xF
-        w_bf = (w_int - zp).to(tl.bfloat16) * sc
+        if SYM_ZP:
+            w_bf = (w_int - 8).to(tl.bfloat16) * sc
+        else:
+            w_bf = (w_int - zp).to(tl.bfloat16) * sc
         offs_k = offs_k8 * 8 + bit_idx
         tl.store(
             out_ptr + offs_k[:, None] * stride_ok + offs_n[None, :] * stride_on,
@@ -313,20 +388,47 @@ def _dequant_w4_to_kn_kernel(
 
 
 class TritonW4A16Linear(torch.nn.Module):
-    """Layer W4A16 Triton autotuned (+ hybrid W4A8 v2 / dequant+rocBLAS) compatibile con AutoRound."""
+    """Autotuned Triton W4A16 linear layer (+ hybrid W4A8 / dequant+rocBLAS) compatible with AutoRound."""
 
-    def __init__(self, in_features: int, out_features: int, group_size: int = 128, bias: bool = True):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        group_size: int = 128,
+        bias: bool = True,
+        empty_init: bool = False,
+    ):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
         self.group_size = group_size
-        self.register_buffer("qweight", torch.zeros((in_features // 8, out_features), dtype=torch.int32))
-        self.register_buffer("qzeros", torch.zeros((in_features // group_size, out_features // 8), dtype=torch.int32))
-        self.register_buffer("scales", torch.zeros((in_features // group_size, out_features), dtype=torch.bfloat16))
-        if bias:
-            self.register_buffer("bias", torch.zeros((out_features,), dtype=torch.bfloat16))
+        self._sym_zp_cache = None
+        if empty_init:
+            self.register_buffer("qweight", None)
+            self.register_buffer("qzeros", None)
+            self.register_buffer("scales", None)
+            self.register_buffer("bias", None)
         else:
-            self.bias = None
+            self.register_buffer("qweight", torch.zeros((in_features // 8, out_features), dtype=torch.int32))
+            self.register_buffer("qzeros", torch.zeros((in_features // group_size, out_features // 8), dtype=torch.int32))
+            self.register_buffer("scales", torch.zeros((in_features // group_size, out_features), dtype=torch.bfloat16))
+            if bias:
+                self.register_buffer("bias", torch.zeros((out_features,), dtype=torch.bfloat16))
+            else:
+                self.bias = None
+
+    def invalidate_caches(self):
+        self._sym_zp_cache = None
+
+    def _is_sym_zp(self, qz: torch.Tensor) -> bool:
+        if qz is None:
+            return True
+        ptr = qz.data_ptr()
+        if self._sym_zp_cache is not None and self._sym_zp_cache[0] == ptr:
+            return self._sym_zp_cache[1]
+        is_sym = bool((qz == 0x77777777).all().item())
+        self._sym_zp_cache = (ptr, is_sym)
+        return is_sym
 
     def _dequant_kn(self, qw: torch.Tensor, qz: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
         K, N = self.in_features, self.out_features
@@ -341,6 +443,7 @@ class TritonW4A16Linear(torch.nn.Module):
             GROUP_SIZE=self.group_size,
             BLOCK_K8=8,
             BLOCK_N=128,
+            SYM_ZP=self._is_sym_zp(qz),
             num_warps=4,
         )
         return w_kn
@@ -355,21 +458,30 @@ class TritonW4A16Linear(torch.nn.Module):
         orig_shape,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
         M, K = x_2d.shape
         N = self.out_features
         dev = x_2d.device
-        M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
 
-        x_int8 = torch.empty((M_pad, K), device=dev, dtype=torch.int8)
+        x_int8 = torch.empty((M, K), device=dev, dtype=torch.int8)
         x_sc = torch.empty((M,), device=dev, dtype=torch.float32)
 
-        block_k = max(256, triton.next_power_of_2(K))
-        _quant_row_int8_single_pass_kernel[(M_pad,)](
-            x_2d, x_int8, x_sc,
-            M, K, x_2d.stride(0), x_int8.stride(0),
-            BLOCK_K=block_k,
-            num_warps=4 if K <= 4096 else 8,
-        )
+        if K <= 8192:
+            block_k = max(256, triton.next_power_of_2(K))
+            _quant_row_int8_single_pass_kernel[(M,)](
+                x_2d, x_int8, x_sc,
+                M, K, x_2d.stride(0), x_int8.stride(0),
+                BLOCK_K=block_k,
+                num_warps=4 if K <= 4096 else 8,
+            )
+        else:
+            _quant_row_int8_two_pass_kernel[(M,)](
+                x_2d, x_int8, x_sc,
+                M, K, x_2d.stride(0), x_int8.stride(0),
+                BLOCK_K=2048,
+                num_warps=4,
+            )
 
         out = torch.empty((M, N), device=dev, dtype=out_dtype)
         grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
@@ -384,7 +496,52 @@ class TritonW4A16Linear(torch.nn.Module):
             out.stride(0), out.stride(1),
             GROUP_SIZE=self.group_size,
             HAS_BIAS=(bias is not None),
+            SYM_ZP=self._is_sym_zp(qz),
         )
+        return out.reshape(*orig_shape[:-1], N)
+
+    def _forward_splitk(
+        self,
+        x_2d: torch.Tensor,
+        qw: torch.Tensor,
+        qz: torch.Tensor,
+        sc: torch.Tensor,
+        bias: torch.Tensor | None,
+        orig_shape,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        M, K = x_2d.shape
+        N = self.out_features
+        dev = x_2d.device
+        block_n = 64
+        block_k = 32 if self.group_size == 32 else 64
+        num_n = triton.cdiv(N, block_n)
+        num_groups = K // self.group_size
+        split_k = min(num_groups, max(1, (48 + num_n - 1) // num_n), 8)
+        if split_k < 2 and num_groups >= 4 and num_n < 48:
+            split_k = min(4, num_groups)
+
+        partial = torch.empty((split_k, N), device=dev, dtype=torch.float32)
+        _w4a16_splitk_kernel[(num_n, split_k)](
+            x_2d, qw, qz, sc, partial,
+            N, K,
+            x_2d.stride(1),
+            qw.stride(0), qw.stride(1),
+            qz.stride(0), qz.stride(1),
+            sc.stride(0), sc.stride(1),
+            partial.stride(0), partial.stride(1),
+            GROUP_SIZE=self.group_size,
+            SYM_ZP=self._is_sym_zp(qz),
+            SPLIT_K=split_k,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+        out = partial.sum(dim=0).unsqueeze(0)
+        if bias is not None:
+            out = out + bias.to(torch.float32)
+        if out.dtype != out_dtype:
+            out = out.to(out_dtype)
         return out.reshape(*orig_shape[:-1], N)
 
     def dequantize_weight(self) -> torch.Tensor:
@@ -401,6 +558,62 @@ class TritonW4A16Linear(torch.nn.Module):
         scales_expanded = self.scales.repeat_interleave(self.group_size, dim=0)
         w_bf16 = (w.to(torch.bfloat16) - zp_expanded.to(torch.bfloat16)) * scales_expanded
         return w_bf16.t().contiguous()
+
+    def forward_situ(self, x: torch.Tensor) -> torch.Tensor:
+        expected_in = 2 * self.in_features
+        if x.shape[-1] != expected_in:
+            raise ValueError(f"Expected last dim {expected_in} for fused situ, got {x.shape[-1]}")
+        orig_shape, orig_dtype = x.shape, x.dtype
+        x_2d = x.reshape(-1, expected_in)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        M = x_2d.shape[0]
+        K = self.in_features
+        N = self.out_features
+        dev = x_2d.device
+        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        if M == 0:
+            return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
+
+        if (
+            _ENABLE_W4A8
+            and x_2d.is_cuda
+            and M >= 1024
+            and (K % 8 == 0)
+            and (N % 8 == 0)
+            and self.group_size in (64, 128)
+            and (K % self.group_size == 0)
+        ):
+            if self.qweight.device != dev:
+                qw = self.qweight.to(dev, non_blocking=True)
+                qz = self.qzeros.to(dev, non_blocking=True)
+                sc = self.scales.to(dev, non_blocking=True)
+                bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+            else:
+                qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
+
+            x_int8, x_sc = quantize_situ_int8(x_2d)
+            out = torch.empty((M, N), device=dev, dtype=out_dtype)
+            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
+            _w4a8_gemm_kernel[grid](
+                x_int8, x_sc, qw, qz, sc,
+                bias if bias is not None else x_2d, out,
+                M, N, K, _bucket_m(M),
+                x_int8.stride(0), x_int8.stride(1),
+                qw.stride(0), qw.stride(1),
+                qz.stride(0), qz.stride(1),
+                sc.stride(0), sc.stride(1),
+                out.stride(0), out.stride(1),
+                GROUP_SIZE=self.group_size,
+                HAS_BIAS=(bias is not None),
+                SYM_ZP=self._is_sym_zp(qz),
+            )
+            return out.reshape(*orig_shape[:-1], N)
+
+        hidden, gate = x_2d.chunk(2, dim=-1)
+        act = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+        return self.forward(act).reshape(*orig_shape[:-1], N)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape, orig_dtype = x.shape, x.dtype
@@ -429,29 +642,19 @@ class TritonW4A16Linear(torch.nn.Module):
             return out.reshape(*orig_shape[:-1], N)
 
         if self.qweight.device != dev:
-            headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
-            needed_bytes = (
-                self.qweight.numel() * self.qweight.element_size()
-                + self.qzeros.numel() * self.qzeros.element_size()
-                + self.scales.numel() * self.scales.element_size()
-                + headroom
-            )
-            if comfy.model_management.get_free_memory(dev) > needed_bytes:
-                self.to(dev)
-                qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
-            else:
-                qw = self.qweight.to(dev, non_blocking=True)
-                qz = self.qzeros.to(dev, non_blocking=True)
-                sc = self.scales.to(dev, non_blocking=True)
-                bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+            qw = self.qweight.to(dev, non_blocking=True)
+            qz = self.qzeros.to(dev, non_blocking=True)
+            sc = self.scales.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
         else:
             qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
 
+        if M == 1 and (K % self.group_size == 0):
+            return self._forward_splitk(x_2d, qw, qz, sc, bias, orig_shape, out_dtype)
+
         if (
             _ENABLE_W4A8
-            and x_2d.is_cuda
             and M >= 1024
-            and K <= 8192
             and (K % 8 == 0)
             and (N % 8 == 0)
             and self.group_size in (64, 128)
@@ -459,7 +662,7 @@ class TritonW4A16Linear(torch.nn.Module):
         ):
             return self._forward_w4a8(x_2d, qw, qz, sc, bias, orig_shape, out_dtype)
 
-        if x_2d.is_cuda and M >= 1024 and (K * N) <= 30_000_000 and (K % 8 == 0):
+        if M >= 1024 and (K * N) <= 30_000_000 and (K % 8 == 0):
             w_kn = self._dequant_kn(qw, qz, sc)
             out = torch.addmm(bias, x_2d, w_kn) if bias is not None else torch.matmul(x_2d, w_kn)
             if out.dtype != out_dtype:
@@ -475,6 +678,8 @@ class TritonW4A16Linear(torch.nn.Module):
             x_2d.stride(0), x_2d.stride(1), qw.stride(0), qw.stride(1),
             qz.stride(0), qz.stride(1), sc.stride(0), sc.stride(1),
             out.stride(0), out.stride(1),
-            GROUP_SIZE=self.group_size, HAS_BIAS=bias is not None,
+            GROUP_SIZE=self.group_size,
+            HAS_BIAS=bias is not None,
+            SYM_ZP=self._is_sym_zp(qz),
         )
         return out.reshape(*orig_shape[:-1], N)

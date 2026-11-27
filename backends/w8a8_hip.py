@@ -1,7 +1,6 @@
 import torch
 import triton
 import triton.language as tl
-import comfy.model_management
 
 _UNSUPPORTED_INT_MM_SHAPES: set[tuple[int, int, int]] = set()
 
@@ -68,6 +67,111 @@ def _quant_row_int8_two_pass_kernel(
 
 
 @triton.jit
+def _situ_quant_row_int8_single_pass_kernel(
+    x_ptr, x_int8_ptr, x_sc_ptr,
+    M_valid, K, stride_xm, stride_qm,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask = offs_k < K
+    q_row_ptr = x_int8_ptr + row * stride_qm
+
+    if row < M_valid:
+        row_ptr = x_ptr + row * stride_xm
+        h = tl.load(row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
+        tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
+        tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
+        vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25)
+        vals = tl.where(mask, vals, 0.0)
+
+        row_max = tl.max(tl.abs(vals), axis=0)
+        scale = tl.maximum(row_max / 127.0, 1e-8)
+        inv_scale = 1.0 / scale
+        tl.store(x_sc_ptr + row, scale)
+
+        scaled = vals * inv_scale
+        rounded = tl.where(scaled >= 0.0, scaled + 0.5, scaled - 0.5).to(tl.int32)
+        q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
+        tl.store(q_row_ptr + offs_k, q, mask=mask)
+    else:
+        tl.store(q_row_ptr + offs_k, tl.zeros((BLOCK_K,), dtype=tl.int8), mask=mask)
+
+
+@triton.jit
+def _situ_quant_row_int8_two_pass_kernel(
+    x_ptr, x_int8_ptr, x_sc_ptr,
+    M_valid, K, stride_xm, stride_qm,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    x_row_ptr = x_ptr + row * stride_xm
+    q_row_ptr = x_int8_ptr + row * stride_qm
+
+    if row < M_valid:
+        row_max = 0.0
+        for k_start in range(0, K, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            mask = offs_k < K
+            h = tl.load(x_row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(x_row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
+            tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
+            tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
+            vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25)
+            vals = tl.where(mask, vals, 0.0)
+            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=0))
+
+        scale = tl.maximum(row_max / 127.0, 1e-8)
+        inv_scale = 1.0 / scale
+        tl.store(x_sc_ptr + row, scale)
+
+        for k_start in range(0, K, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            mask = offs_k < K
+            h = tl.load(x_row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(x_row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
+            tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
+            tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
+            vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25) * inv_scale
+            rounded = tl.where(vals >= 0.0, vals + 0.5, vals - 0.5).to(tl.int32)
+            q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
+            tl.store(q_row_ptr + offs_k, q, mask=mask)
+    else:
+        zeros = tl.zeros((BLOCK_K,), dtype=tl.int8)
+        for k_start in range(0, K, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            tl.store(q_row_ptr + offs_k, zeros, mask=offs_k < K)
+
+
+def quantize_situ_int8(x_2d_2k: torch.Tensor, M_pad: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute situ([hidden | gate]) in registers and quantize rows directly to int8."""
+    M, two_k = x_2d_2k.shape
+    K = two_k // 2
+    rows = M_pad if M_pad is not None else M
+    dev = x_2d_2k.device
+    x_int8 = torch.empty((rows, K), device=dev, dtype=torch.int8)
+    x_sc = torch.empty((M,), device=dev, dtype=torch.float32)
+
+    if K <= 4096:
+        block_k = max(256, triton.next_power_of_2(K))
+        _situ_quant_row_int8_single_pass_kernel[(rows,)](
+            x_2d_2k, x_int8, x_sc,
+            M, K, x_2d_2k.stride(0), x_int8.stride(0),
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+    else:
+        _situ_quant_row_int8_two_pass_kernel[(rows,)](
+            x_2d_2k, x_int8, x_sc,
+            M, K, x_2d_2k.stride(0), x_int8.stride(0),
+            BLOCK_K=2048,
+            num_warps=4,
+        )
+    return x_int8, x_sc
+
+
+@triton.jit
 def _dequant_epilogue_kernel(
     acc_ptr, x_sc_ptr, w_sc_ptr, bias_ptr, out_ptr,
     M, N, stride_am, stride_an, stride_om, stride_on,
@@ -121,6 +225,80 @@ class HipW8A8Linear(torch.nn.Module):
             return (w_bf * sc_bf.view(-1, 1)).contiguous()
         return (w_bf * sc_bf).contiguous()
 
+    def _forward_cuda_int8(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        w: torch.Tensor,
+        w_sc: torch.Tensor,
+        bias: torch.Tensor | None,
+        M: int,
+        N: int,
+        K: int,
+        M_pad: int,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        shape_key = (M_pad, N, K)
+        if shape_key in _UNSUPPORTED_INT_MM_SHAPES:
+            return None
+        try:
+            acc_i32 = torch._int_mm(x_int8, w.t())
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except RuntimeError:
+            _UNSUPPORTED_INT_MM_SHAPES.add(shape_key)
+            return None
+
+        out = torch.empty((M, N), device=x_int8.device, dtype=out_dtype)
+        block_m = 16 if M <= 16 else 32
+        _dequant_epilogue_kernel[(triton.cdiv(M, block_m), triton.cdiv(N, 128))](
+            acc_i32, x_sc, w_sc,
+            bias if bias is not None else out, out,
+            M, N,
+            acc_i32.stride(0), acc_i32.stride(1),
+            out.stride(0), out.stride(1),
+            HAS_BIAS=bias is not None,
+            PER_CHANNEL=(w_sc.numel() > 1),
+            BLOCK_M=block_m, BLOCK_N=128,
+            num_warps=4,
+        )
+        return out
+
+    def forward_situ(self, x: torch.Tensor) -> torch.Tensor:
+        expected_in = 2 * self.in_features
+        if x.shape[-1] != expected_in:
+            raise ValueError(f"Expected last dim {expected_in} for fused situ, got {x.shape[-1]}")
+        orig_shape, orig_dtype = x.shape, x.dtype
+        x_2d = x.reshape(-1, expected_in)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        dev = x_2d.device
+        M = x_2d.shape[0]
+        K = self.in_features
+        N = self.out_features
+        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        if M == 0:
+            return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
+
+        if x_2d.is_cuda and (K % 8 == 0) and (N % 8 == 0):
+            M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
+            if (M_pad, N, K) not in _UNSUPPORTED_INT_MM_SHAPES:
+                if self.weight.device != dev:
+                    w = self.weight.to(dev, non_blocking=True)
+                    w_sc = self.weight_scale.to(dev, non_blocking=True)
+                    bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+                else:
+                    w, w_sc, bias = self.weight, self.weight_scale, self.bias
+                x_int8, x_sc = quantize_situ_int8(x_2d, M_pad=M_pad)
+                out = self._forward_cuda_int8(x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, out_dtype)
+                if out is not None:
+                    return out.reshape(*orig_shape[:-1], N)
+
+        hidden, gate = x_2d.chunk(2, dim=-1)
+        act = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+        return self.forward(act).reshape(*orig_shape[:-1], N)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape, orig_dtype = x.shape, x.dtype
         x_2d = x.reshape(-1, self.in_features)
@@ -128,33 +306,35 @@ class HipW8A8Linear(torch.nn.Module):
             x_2d = x_2d.contiguous()
 
         dev = x_2d.device
-
-        if self.weight.device != dev:
-            headroom = max(512 * 1024 * 1024, comfy.model_management.minimum_inference_memory())
-            needed_bytes = (
-                self.weight.numel() * self.weight.element_size()
-                + self.weight_scale.numel() * self.weight_scale.element_size()
-                + headroom
-            )
-            if comfy.model_management.get_free_memory(dev) > needed_bytes:
-                self.to(dev)
-                w, w_sc, bias = self.weight, self.weight_scale, self.bias
-            else:
-                w = self.weight.to(dev, non_blocking=True)
-                w_sc = self.weight_scale.to(dev, non_blocking=True)
-                bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
-        else:
-            w, w_sc, bias = self.weight, self.weight_scale, self.bias
-
         M, K = x_2d.shape
         N = self.out_features
         out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
         if M == 0:
             return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
+
+        if not x_2d.is_cuda:
+            compute_dtype = out_dtype
+            x_fb = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+            w_deq = self.dequantize_weight()
+            if w_deq.device != dev:
+                w_deq = w_deq.to(dev)
+            if w_deq.dtype != compute_dtype:
+                w_deq = w_deq.to(compute_dtype)
+            bias_fb = self.bias.to(device=dev, dtype=compute_dtype) if self.bias is not None else None
+            out = torch.nn.functional.linear(x_fb, w_deq, bias_fb)
+            return out.reshape(*orig_shape[:-1], N)
+
+        if self.weight.device != dev:
+            w = self.weight.to(dev, non_blocking=True)
+            w_sc = self.weight_scale.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            w, w_sc, bias = self.weight, self.weight_scale, self.bias
+
         M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
         shape_key = (M_pad, N, K)
 
-        if x_2d.is_cuda and (K % 8 == 0) and (N % 8 == 0) and (shape_key not in _UNSUPPORTED_INT_MM_SHAPES):
+        if (K % 8 == 0) and (N % 8 == 0) and (shape_key not in _UNSUPPORTED_INT_MM_SHAPES):
             x_int8 = torch.empty((M_pad, K), device=dev, dtype=torch.int8)
             x_sc = torch.empty((M,), device=dev, dtype=torch.float32)
 
@@ -176,6 +356,8 @@ class HipW8A8Linear(torch.nn.Module):
 
             try:
                 acc_i32 = torch._int_mm(x_int8, w.t())
+            except torch.cuda.OutOfMemoryError:
+                raise
             except RuntimeError:
                 _UNSUPPORTED_INT_MM_SHAPES.add(shape_key)
                 acc_i32 = None
