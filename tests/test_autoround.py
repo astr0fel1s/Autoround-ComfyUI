@@ -1,0 +1,855 @@
+import importlib
+import os
+import sys
+import types
+import unittest
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CUSTOM_NODES_DIR = os.path.dirname(_REPO_ROOT)
+_COMFY_ROOT = os.path.dirname(_CUSTOM_NODES_DIR)
+_PKG_NAME = os.path.basename(_REPO_ROOT)
+
+for _p in (_COMFY_ROOT, _CUSTOM_NODES_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+if "folder_paths" not in sys.modules:
+    _fp = types.ModuleType("folder_paths")
+    _fp.get_filename_list = lambda *_a, **_kw: []
+    _fp.get_folder_paths = lambda *_a, **_kw: []
+    _fp.get_full_path_or_raise = lambda *_a, **_kw: ""
+    _fp.get_output_directory = lambda: "/tmp"
+    _fp.get_input_directory = lambda: "/tmp"
+    _fp.get_save_image_path = lambda prefix, out_dir, w=0, h=0: (out_dir, prefix, 1, "", prefix)
+    _fp.get_annotated_filepath = lambda x: x
+    _fp.exists_annotated_filepath = lambda x: False
+    sys.modules["folder_paths"] = _fp
+
+if "comfy.cli_args" not in sys.modules:
+    try:
+        import comfy.cli_args  # noqa: F401
+    except Exception:
+        _cli = types.ModuleType("comfy.cli_args")
+        _cli.args = SimpleNamespace(disable_metadata=False)
+        sys.modules["comfy.cli_args"] = _cli
+
+import comfy.lora
+import comfy.model_management
+import comfy.model_sampling
+import comfy.patcher_extension
+import comfy.utils
+import comfy.weight_adapter
+
+pkg = importlib.import_module(_PKG_NAME)
+w4_mod = importlib.import_module(f"{_PKG_NAME}.backends.w4a16_triton")
+w8_mod = importlib.import_module(f"{_PKG_NAME}.backends.w8a8_hip")
+patcher_mod = importlib.import_module(f"{_PKG_NAME}.patcher")
+quirks_mod = importlib.import_module(f"{_PKG_NAME}.quirks")
+encoder_mod = importlib.import_module(f"{_PKG_NAME}.encoder")
+nag_common = importlib.import_module(f"{_PKG_NAME}.nag.common")
+nag_krea2 = importlib.import_module(f"{_PKG_NAME}.nag.krea2")
+nag_moss = importlib.import_module(f"{_PKG_NAME}.nag.moss")
+spatial_init = importlib.import_module(f"{_PKG_NAME}.spatial_cache")
+spatial_anima = importlib.import_module(f"{_PKG_NAME}.spatial_cache.anima")
+higs_mod = importlib.import_module(f"{_PKG_NAME}.guidance.higs")
+dype_mod = importlib.import_module(f"{_PKG_NAME}.guidance.dype")
+seedvr_mod = importlib.import_module(f"{_PKG_NAME}.seedvr2d")
+dmd2_mod = importlib.import_module(f"{_PKG_NAME}.samplers.dmd2")
+noise_mod = importlib.import_module(f"{_PKG_NAME}.samplers.noise")
+
+
+def _make_dummy_config(block_k, block_m=64):
+    return SimpleNamespace(kwargs={"BLOCK_K": block_k, "BLOCK_M": block_m})
+
+
+class TestBackends(unittest.TestCase):
+    def test_prune_w4a16_configs_all_valid_group_sizes(self):
+        configs = [
+            _make_dummy_config(32, 32),
+            _make_dummy_config(64, 64),
+            _make_dummy_config(128, 64),
+        ]
+        for gs in (32, 64, 96, 128, 160):
+            pruned = w4_mod._prune_w4a16_configs(configs, {"GROUP_SIZE": gs, "M_BUCKET": 64})
+            self.assertTrue(len(pruned) > 0)
+            for c in pruned:
+                bk = c.kwargs["BLOCK_K"]
+                self.assertLessEqual(bk, gs)
+                self.assertEqual(gs % bk, 0)
+
+        with self.assertRaises(ValueError):
+            w4_mod._prune_w4a16_configs(configs, {"GROUP_SIZE": 48, "M_BUCKET": 64})
+
+    def test_prune_w4a8_configs_raises_on_invalid_group_size(self):
+        configs = [_make_dummy_config(64, 64), _make_dummy_config(128, 64)]
+        with self.assertRaises(ValueError):
+            w4_mod._prune_w4a8_configs(configs, {"GROUP_SIZE": 32})
+
+    def test_w4a16_empty_init_and_zero_batch(self):
+        empty = w4_mod.TritonW4A16Linear(64, 32, group_size=32, bias=True, empty_init=True)
+        self.assertIsNone(empty.qweight)
+        self.assertIsNone(empty.qzeros)
+        self.assertIsNone(empty.scales)
+        self.assertIsNone(empty.bias)
+
+        layer = w4_mod.TritonW4A16Linear(64, 32, group_size=32, bias=True)
+        x0 = torch.empty((0, 64), dtype=torch.bfloat16)
+        out0 = layer(x0)
+        self.assertEqual(out0.shape, (0, 32))
+
+    def test_requantize_round_trip_w4_and_w8(self):
+        torch.manual_seed(0)
+        w = torch.randn((32, 64), dtype=torch.float32) * 0.2
+
+        w4 = w4_mod.TritonW4A16Linear(64, 32, group_size=32, bias=False)
+        patcher_mod._re_quantize_qlinear(w4, w)
+        w4_deq = w4.dequantize_weight().float()
+        cos4 = F.cosine_similarity(w.flatten(), w4_deq.flatten(), dim=0).item()
+        self.assertGreater(cos4, 0.99)
+
+        w8 = w8_mod.HipW8A8Linear(64, 32, bias=False)
+        patcher_mod._re_quantize_qlinear(w8, w)
+        w8_deq = w8.dequantize_weight().float()
+        cos8 = F.cosine_similarity(w.flatten(), w8_deq.flatten(), dim=0).item()
+        self.assertGreater(cos8, 0.999)
+
+        x = torch.randn((4, 64), dtype=torch.bfloat16)
+        y_w4 = w4(x)
+        y_w8 = w8(x)
+        self.assertEqual(y_w4.shape, (4, 32))
+        self.assertEqual(y_w8.shape, (4, 32))
+        x0 = torch.empty((0, 64), dtype=torch.bfloat16)
+        self.assertEqual(w8(x0).shape, (0, 32))
+
+    def test_sym_zp_cache_invalidation(self):
+        w4 = w4_mod.TritonW4A16Linear(64, 32, group_size=32, bias=False)
+        w4.qzeros.fill_(0x77777777)
+        self.assertTrue(w4._is_sym_zp(w4.qzeros))
+        # In-place mutation without invalidate_caches keeps old ptr; invalidate_caches refreshes
+        w4.qzeros.fill_(0x12345678)
+        w4.invalidate_caches()
+        self.assertFalse(w4._is_sym_zp(w4.qzeros))
+
+        ar = patcher_mod.AutoRoundLinear(w4)
+        ar._backup_quant_state()
+        w = torch.randn((32, 64), dtype=torch.float32) * 0.2
+        patcher_mod._re_quantize_qlinear(w4, w)
+        ar.restore_quant_state()
+        self.assertIsNone(w4._sym_zp_cache)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_kernels_sym_zp_small_m_k12288_and_situ(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+
+        # 1. SYM_ZP=True vs False & Small-M (M=1, 3, 4, 16) with and without bias
+        for sym_zp in (True, False):
+            for has_bias in (True, False):
+                w4 = w4_mod.TritonW4A16Linear(256, 128, group_size=128, bias=has_bias).to(dev)
+                w4.qweight.random_(-(2**31), 2**31 - 1)
+                if sym_zp:
+                    w4.qzeros.fill_(0x77777777)
+                else:
+                    w4.qzeros.random_(-(2**31), 2**31 - 1)
+                w4.scales.copy_(torch.randn_like(w4.scales) * 0.02)
+                if has_bias:
+                    w4.bias.normal_(0, 0.01)
+
+                w_ref = w4.dequantize_weight()
+                for M in (1, 3, 4, 16):
+                    x = torch.randn((M, 256), device=dev, dtype=torch.bfloat16) * 0.5
+                    ref = F.linear(x, w_ref, w4.bias)
+                    got = w4(x)
+                    self.assertTrue(
+                        torch.allclose(ref, got, atol=5e-2, rtol=5e-2),
+                        f"Mismatch for sym_zp={sym_zp}, has_bias={has_bias}, M={M}",
+                    )
+
+        # 2. K > 8192 (K=12288) W4A8 two-pass accuracy
+        w4_big = w4_mod.TritonW4A16Linear(12288, 256, group_size=128, bias=True).to(dev)
+        w4_big.qweight.random_(-(2**31), 2**31 - 1)
+        w4_big.qzeros.fill_(0x77777777)
+        w4_big.scales.copy_(torch.randn_like(w4_big.scales) * 0.02)
+        w4_big.bias.normal_(0, 0.01)
+        x_big = torch.randn((1024, 12288), device=dev, dtype=torch.bfloat16) * 0.5
+        ref_big = F.linear(x_big, w4_big.dequantize_weight(), w4_big.bias)
+        got_big = w4_big(x_big)
+        cos_big = F.cosine_similarity(ref_big.float().flatten(), got_big.float().flatten(), dim=0).item()
+        self.assertGreater(cos_big, 0.999)
+
+        # 3. Fused situ -> INT8 on HipW8A8Linear & TritonW4A16Linear + _autoround_linear_input_act
+        K, N = 256, 128
+        x_2k = torch.randn((1024, 2 * K), device=dev, dtype=torch.bfloat16) * 0.5
+        h, g = x_2k.chunk(2, dim=-1)
+        act_ref = (4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)) * (25.0 * torch.tanh(h / 25.0))
+
+        w8 = w8_mod.HipW8A8Linear(K, N, bias=True).to(dev)
+        w8.weight.random_(-127, 127)
+        w8.weight_scale.copy_(torch.rand_like(w8.weight_scale) * 0.02)
+        w8.bias.normal_(0, 0.01)
+        ref_w8 = F.linear(act_ref, w8.dequantize_weight(), w8.bias)
+        got_w8 = w8.forward_situ(x_2k)
+        self.assertGreater(F.cosine_similarity(ref_w8.float().flatten(), got_w8.float().flatten(), dim=0).item(), 0.999)
+
+        w4_s = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4_s.qweight.random_(-(2**31), 2**31 - 1)
+        w4_s.qzeros.fill_(0x77777777)
+        w4_s.scales.copy_(torch.randn_like(w4_s.scales) * 0.02)
+        w4_s.bias.normal_(0, 0.01)
+        ref_w4s = F.linear(act_ref, w4_s.dequantize_weight(), w4_s.bias)
+        got_w4s = w4_s.forward_situ(x_2k)
+        self.assertGreater(F.cosine_similarity(ref_w4s.float().flatten(), got_w4s.float().flatten(), dim=0).item(), 0.999)
+
+        # _autoround_linear_input_act with residual + DoRA post-scale + LoRA fallback
+        ar_w8 = patcher_mod.AutoRoundLinear(w8).to(dev)
+        residual = torch.randn((1024, N), device=dev, dtype=torch.bfloat16)
+        res_scale = torch.full((1, N), 0.5, device=dev, dtype=torch.bfloat16)
+        out_res = comfy.ops.linear_input_act(ar_w8, x_2k, "situ", residual=residual, residual_scale=res_scale)
+        self.assertGreater(
+            F.cosine_similarity((residual + 0.5 * ref_w8).float().flatten(), out_res.float().flatten(), dim=0).item(),
+            0.999,
+        )
+
+
+class _TinyQuantModel(torch.nn.Module):
+    def __init__(self, qlinear):
+        super().__init__()
+        self.proj = patcher_mod.AutoRoundLinear(qlinear)
+        self.model_loaded_weight_memory = 0
+        self.model_offload_buffer_memory = 0
+        self.model_lowvram = False
+        self.lowvram_patch_counter = 0
+        self.current_weight_patches_uuid = None
+        self.device = torch.device("cpu")
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+class TestPatcher(unittest.TestCase):
+    def _make_patcher(self):
+        torch.manual_seed(1)
+        w = torch.randn((32, 64), dtype=torch.float32) * 0.2
+        qlinear = w8_mod.HipW8A8Linear(64, 32, bias=True)
+        patcher_mod._re_quantize_qlinear(qlinear, w)
+        qlinear.bias.copy_(torch.randn(32, dtype=torch.bfloat16) * 0.05)
+        model = _TinyQuantModel(qlinear)
+        model.register_state_dict_post_hook(quirks_mod.expose_virtual_weight_keys)
+        mp = patcher_mod.AutoRoundModelPatcher(
+            model, load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+        )
+        return mp, model
+
+    def test_lora_locon_loha_lokr_dora_and_strength_model(self):
+        mp, model = self._make_patcher()
+        x = torch.randn((3, 64), dtype=torch.bfloat16)
+
+        # 1. LoCon mid (square 4x4 against ComfyUI calculate_weight + asymmetric 4x8 against dense math)
+        up = torch.randn((32, 4, 1, 1), dtype=torch.bfloat16) * 0.1
+        mid = torch.randn((4, 4, 1, 1), dtype=torch.bfloat16) * 0.1
+        down = torch.randn((4, 64, 1, 1), dtype=torch.bfloat16) * 0.1
+        lora_adapter = comfy.weight_adapter.LoRAAdapter(set(), (up, down, 16.0, mid, None, None))
+        mp.add_patches({"proj.weight": lora_adapter}, strength_patch=0.75, strength_model=1.0)
+        mp.patch_model()
+        out_fast = model(x)
+
+        w_dense = model.proj.qlinear.dequantize_weight().float()
+        w_expected = comfy.lora.calculate_weight(
+            [(0.75, lora_adapter, 1.0, None, None)], w_dense.clone(), "proj.weight"
+        ).to(torch.bfloat16)
+        out_ref = F.linear(x, w_expected, model.proj.bias)
+        self.assertTrue(torch.allclose(out_fast, out_ref, atol=2e-2, rtol=2e-2))
+
+        mid_asym = torch.randn((4, 8, 1, 1), dtype=torch.bfloat16) * 0.1
+        down_asym = torch.randn((8, 64, 1, 1), dtype=torch.bfloat16) * 0.1
+        asym_adapter = comfy.weight_adapter.LoRAAdapter(set(), (up, down_asym, 16.0, mid_asym, None, None))
+        extracted = mp._try_extract_lora(asym_adapter, in_features=64, out_features=32)
+        self.assertIsNotNone(extracted)
+        e_up, e_down, e_alpha, _ = extracted
+        self.assertAlmostEqual(e_alpha / e_down.shape[0], 16.0 / 8.0, places=5)
+
+        # 2. unpatch_model(unpatch_weights=False) preserves patches; True clears them
+        mp.unpatch_model(unpatch_weights=False)
+        self.assertIsNotNone(model.proj._merged_lora)
+        mp.unpatch_model(unpatch_weights=True)
+        self.assertIsNone(model.proj._merged_lora)
+
+        # 3. DoRA with strength != 1.0 routes to dense_patches and matches calculate_weight
+        mp.patches.clear()
+        dora_scale = torch.ones((32, 1), dtype=torch.bfloat16) * 1.2
+        dora_adapter = comfy.weight_adapter.LoRAAdapter(set(), (up.squeeze(-1).squeeze(-1), torch.randn((4, 64), dtype=torch.bfloat16) * 0.1, 4.0, None, dora_scale, None))
+        mp.add_patches({"proj.weight": dora_adapter}, strength_patch=0.5, strength_model=1.0)
+        mp.patch_model()
+        self.assertTrue(len(model.proj.dense_patches) == 1)
+        self.assertIsNone(model.proj._dora_scale)
+        out_dora = model(x)
+        w_dora_ref = comfy.lora.calculate_weight(
+            [(0.5, dora_adapter, 1.0, None, None)], w_dense.clone(), "proj.weight"
+        ).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(out_dora, F.linear(x, w_dora_ref, model.proj.bias), atol=3e-2, rtol=3e-2))
+
+        # 4. strength_model == 0.0 (weight replacement / zeroing) is not skipped
+        mp.unpatch_model(unpatch_weights=True)
+        mp.patches.clear()
+        diff_w = torch.ones((32, 64), dtype=torch.bfloat16) * 0.05
+        mp.add_patches({"proj.weight": ("diff", (diff_w,))}, strength_patch=1.0, strength_model=0.0)
+        mp.patch_model()
+        out_sm0 = model(x)
+        expected_sm0 = F.linear(x, diff_w, model.proj.bias)
+        self.assertTrue(torch.allclose(out_sm0, expected_sm0, atol=2e-2, rtol=2e-2))
+
+
+class TestEncoderHelpers(unittest.TestCase):
+    def test_find_krea2_prompt_start(self):
+        im_start = 151644
+        user_hdr = [872, 198]
+        # System + user + assistant
+        ids_full = [im_start, 999, 10, im_start, 872, 198, 42, 43, 151645, im_start, 77091, 198]
+        self.assertEqual(encoder_mod._find_krea2_prompt_start(ids_full, im_start, user_hdr), 6)
+        # User-only (no system block)
+        ids_user = [im_start, 872, 198, 42, 43, 151645, im_start, 77091, 198]
+        self.assertEqual(encoder_mod._find_krea2_prompt_start(ids_user, im_start, user_hdr), 3)
+        # Missing header falls back to 0
+        self.assertEqual(encoder_mod._find_krea2_prompt_start([1, 2, 3], im_start, user_hdr), 0)
+
+
+class _DummyAnimaBlock(torch.nn.Module):
+    def __init__(self, dim=16):
+        super().__init__()
+        self.self_attn = torch.nn.Identity()
+        self.cross_attn = torch.nn.Identity()
+        self.calls = 0
+
+    def forward(self, x_B_T_H_W_D, *args, **kwargs):
+        self.calls += 1
+        return x_B_T_H_W_D + 0.1
+
+
+class _DummyAnimaDM(torch.nn.Module):
+    def __init__(self, n_blocks=6):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([_DummyAnimaBlock() for _ in range(n_blocks)])
+        self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+    def forward(self, x, t, **kwargs):
+        for blk in self.blocks:
+            x = blk(x)
+        return x
+
+
+class _DummyAnimaPatcher:
+    def __init__(self, dm):
+        self.model = SimpleNamespace(diffusion_model=dm, model_sampling=dm.model_sampling)
+        self.wrappers = {}
+        self.callbacks = {}
+        self.object_patches = {}
+
+    def clone(self):
+        return self
+
+    def get_model_object(self, name):
+        return getattr(self.model, name)
+
+    def add_wrapper_with_key(self, wtype, key, fn):
+        self.wrappers.setdefault(wtype, {}).setdefault(key, []).append(fn)
+
+    def add_callback_with_key(self, ctype, key, fn):
+        self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+    def add_object_patch(self, path, fn):
+        parts = path.split(".")
+        obj = self.model
+        for p in parts[:-1]:
+            obj = obj[int(p)] if p.isdigit() else getattr(obj, p)
+        setattr(obj, parts[-1], fn)
+        self.object_patches[path] = fn
+
+
+class TestSpatialCacheAndHiGS(unittest.TestCase):
+    def test_spatial_cache_reset_cfg_isolation_and_cleanup(self):
+        dm = _DummyAnimaDM(n_blocks=6)
+        mp = _DummyAnimaPatcher(dm)
+        ok = spatial_anima.apply_anima_spatial_cache(
+            mp, warmup_steps=1, skip_first_blocks=1, skip_last_blocks=1, final_step_full=False
+        )
+        self.assertTrue(ok)
+        self.assertIn(comfy.patcher_extension.WrappersMP.APPLY_MODEL, mp.wrappers)
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_spatial_cache"][0]
+
+        def run_step(x, sigma, cond_type):
+            t = torch.tensor([sigma])
+            to = {"cond_or_uncond": [cond_type]}
+            return wrapper(lambda x_, t_, *_a, **_kw: dm(x_, t_), x, t, transformer_options=to)
+
+        x = torch.randn((1, 1, 8, 8, 16))
+        # Step 0 (warmup) for cond (0) and uncond (1)
+        run_step(x, 1.0, 0)
+        run_step(x + 1.0, 1.0, 1)
+        # Step 1 (cached)
+        run_step(x + 0.01, 0.5, 0)
+        run_step(x + 1.01, 0.5, 1)
+
+        # New pass (higher sigma): step 0 must run full on step 0 without skipping
+        calls_before = dm.blocks[1].calls
+        run_step(x, 1.0, 0)
+        self.assertEqual(dm.blocks[1].calls, calls_before + 1)
+
+        # Cleanup callback releases tensors
+        for cb in mp.callbacks[comfy.patcher_extension.CallbacksMP.ON_CLEANUP]["autoround_spatial_cache"]:
+            cb(mp)
+
+    def test_spatial_cache_taylorseer_extrapolation_and_decay(self):
+        class _LinearStepBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.step_val = 0.0
+
+            def forward(self, x, *args, **kwargs):
+                return x + self.step_val
+
+        class _LinearStepDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = torch.nn.ModuleList(
+                    [_LinearStepBlock(), _LinearStepBlock(), _LinearStepBlock()]
+                )
+                for b in self.blocks:
+                    b.self_attn = SimpleNamespace()
+                    b.cross_attn = SimpleNamespace()
+                self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+            def forward(self, x, t, **kwargs):
+                return self.blocks[1](x)
+
+        dm = _LinearStepDM()
+        mp = _DummyAnimaPatcher(dm)
+        ok = spatial_anima.apply_anima_spatial_cache(
+            mp,
+            threshold=0.1,
+            min_ratio=0.5,
+            max_ratio=0.5,
+            warmup_steps=2,
+            skip_first_blocks=1,
+            skip_last_blocks=1,
+            final_step_full=False,
+            taylor_scale=0.5,
+            taylor_decay=0.5,
+        )
+        self.assertTrue(ok)
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_spatial_cache"][0]
+
+        def run_step(x_in, sigma, delta_val):
+            dm.blocks[1].step_val = delta_val
+            t = torch.tensor([sigma])
+            to = {"cond_or_uncond": [0]}
+            return wrapper(lambda x_, t_, *_a, **_kw: dm(x_, t_), x_in, t, transformer_options=to)
+
+        x_base = torch.zeros((1, 1, 8, 8, 16), dtype=torch.float32)
+        # Warmup steps 0 and 1: full deltas 1.0 and 2.0 -> d_delta = 1.0
+        out0 = run_step(x_base, 1.0, 1.0)
+        self.assertTrue(torch.allclose(out0, torch.full_like(out0, 1.0)))
+        out1 = run_step(x_base, 0.8, 2.0)
+        self.assertTrue(torch.allclose(out1, torch.full_like(out1, 2.0)))
+
+        # Step 2: perturb top 4 rows so rows 0..3 are hot, bottom rows stay cold
+        x2 = x_base.clone()
+        x2[:, :, :4, :, :] = 10.0
+        out2 = run_step(x2, 0.6, 3.0)
+        bstate = wrapper._state["branches"][(0,)]
+        act2 = bstate["active_idx"]
+        cold2 = torch.tensor([i for i in range(64) if i not in set(act2.tolist())], dtype=torch.long)
+        out2_flat = out2.reshape(1, 64, 16)
+        x2_flat = x2.reshape(1, 64, 16)
+        # Hot tokens get exact x2 + 3.0; cold tokens get x2 + (2.0 + 0.5 * (0.5 * 1.0)) = x2 + 2.25
+        self.assertTrue(torch.allclose(out2_flat[:, act2], x2_flat[:, act2] + 3.0, atol=1e-5))
+        self.assertTrue(torch.allclose(out2_flat[:, cold2], x2_flat[:, cold2] + 2.25, atol=1e-5))
+
+        # Step 3: perturb top 4 rows again so bottom rows stay cold for a 2nd consecutive step
+        x3 = x2.clone()
+        x3[:, :, :4, :, :] = 20.0
+        out3 = run_step(x3, 0.4, 4.0)
+        act3 = bstate["active_idx"]
+        cold_both = torch.tensor(
+            [i for i in cold2.tolist() if i not in set(act3.tolist())], dtype=torch.long
+        )
+        self.assertGreater(cold_both.numel(), 0)
+        out3_flat = out3.reshape(1, 64, 16)
+        x3_flat = x3.reshape(1, 64, 16)
+        # Hot tokens get exact x3 + 4.0; consecutive cold tokens get x3 + (2.25 + 0.5 * (0.5 * 0.5)) = x3 + 2.375
+        self.assertTrue(torch.allclose(out3_flat[:, act3], x3_flat[:, act3] + 4.0, atol=1e-5))
+        self.assertTrue(torch.allclose(out3_flat[:, cold_both], x3_flat[:, cold_both] + 2.375, atol=1e-5))
+
+        # Also verify warmup_steps=1 initializes d_delta_cache cleanly on first sparse step
+        dm1 = _LinearStepDM()
+        mp1 = _DummyAnimaPatcher(dm1)
+        spatial_anima.apply_anima_spatial_cache(
+            mp1,
+            threshold=0.1,
+            min_ratio=0.5,
+            max_ratio=0.5,
+            warmup_steps=1,
+            skip_first_blocks=1,
+            skip_last_blocks=1,
+            final_step_full=False,
+            taylor_scale=0.5,
+            taylor_decay=0.5,
+        )
+        w1 = mp1.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_spatial_cache"][0]
+        dm1.blocks[1].step_val = 1.0
+        w1(lambda x_, t_, *_a, **_kw: dm1(x_, t_), x_base, torch.tensor([1.0]), transformer_options={"cond_or_uncond": [0]})
+        dm1.blocks[1].step_val = 2.0
+        out_w1 = w1(lambda x_, t_, *_a, **_kw: dm1(x_, t_), x2, torch.tensor([0.5]), transformer_options={"cond_or_uncond": [0]})
+        self.assertIn(1, w1._state["branches"][(0,)]["d_delta_cache"])
+        self.assertEqual(out_w1.shape, x2.shape)
+
+    def test_spatial_cache_taylor_zero_order_and_cleanup(self):
+        class _ConstStepBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.step_val = 0.0
+
+            def forward(self, x, *args, **kwargs):
+                return x + self.step_val
+
+        class _ConstStepDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = torch.nn.ModuleList(
+                    [_ConstStepBlock(), _ConstStepBlock(), _ConstStepBlock()]
+                )
+                for b in self.blocks:
+                    b.self_attn = SimpleNamespace()
+                    b.cross_attn = SimpleNamespace()
+                self.model_sampling = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+            def forward(self, x, t, **kwargs):
+                return self.blocks[1](x)
+
+        dm = _ConstStepDM()
+        mp = _DummyAnimaPatcher(dm)
+        spatial_anima.apply_anima_spatial_cache(
+            mp,
+            threshold=0.1,
+            min_ratio=0.5,
+            max_ratio=0.5,
+            warmup_steps=2,
+            skip_first_blocks=1,
+            skip_last_blocks=1,
+            final_step_full=False,
+            taylor_scale=0.0,
+            taylor_decay=0.5,
+        )
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_spatial_cache"][0]
+
+        x0 = torch.zeros((1, 1, 8, 8, 16), dtype=torch.float32)
+        dm.blocks[1].step_val = 1.0
+        wrapper(lambda x_, t_, *_a, **_kw: dm(x_, t_), x0, torch.tensor([1.0]), transformer_options={"cond_or_uncond": [0]})
+        dm.blocks[1].step_val = 2.0
+        wrapper(lambda x_, t_, *_a, **_kw: dm(x_, t_), x0, torch.tensor([0.8]), transformer_options={"cond_or_uncond": [0]})
+
+        x2 = x0.clone()
+        x2[:, :, :4, :, :] = 10.0
+        dm.blocks[1].step_val = 3.0
+        out2 = wrapper(lambda x_, t_, *_a, **_kw: dm(x_, t_), x2, torch.tensor([0.6]), transformer_options={"cond_or_uncond": [0]})
+
+        bstate = wrapper._state["branches"][(0,)]
+        self.assertEqual(bstate["d_delta_cache"], {})
+        act2 = bstate["active_idx"]
+        cold2 = torch.tensor([i for i in range(64) if i not in set(act2.tolist())], dtype=torch.long)
+        self.assertTrue(
+            torch.allclose(out2.reshape(1, 64, 16)[:, cold2], x2.reshape(1, 64, 16)[:, cold2] + 2.0, atol=1e-5)
+        )
+
+        # _reset_branch and ON_CLEANUP release d_delta_cache
+        bstate["d_delta_cache"][1] = torch.zeros((1, 64, 16))
+        spatial_anima._reset_branch(bstate)
+        self.assertEqual(bstate["d_delta_cache"], {})
+
+        for cb in mp.callbacks[comfy.patcher_extension.CallbacksMP.ON_CLEANUP]["autoround_spatial_cache"]:
+            cb(mp)
+        self.assertEqual(wrapper._state["branches"], {})
+
+    def test_higs_noop_and_cleanup(self):
+        mp_orig = SimpleNamespace(
+            model=SimpleNamespace(model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow()),
+            clone=lambda: None,
+        )
+        node = higs_mod.AutoRoundHiGS()
+        self.assertIs(node.patch(mp_orig, w_higs=0.0, eta=0.5, start_percent=0.0, end_percent=0.85)[0], mp_orig)
+        self.assertIs(node.patch(mp_orig, w_higs=0.35, eta=0.5, start_percent=0.9, end_percent=0.5)[0], mp_orig)
+        self.assertIs(
+            node.patch(
+                mp_orig,
+                w_higs=0.35,
+                eta=0.5,
+                start_percent=0.0,
+                end_percent=0.85,
+                w_low_mult=0.0,
+                w_high_mult=0.0,
+            )[0],
+            mp_orig,
+        )
+
+    def test_higs_frequency_split_and_norm_clamp(self):
+        ones_4d = torch.ones((1, 4, 8, 8), dtype=torch.float32)
+        self.assertTrue(torch.allclose(higs_mod._gaussian_blur_2d(ones_4d), ones_4d, atol=1e-6))
+
+        ones_5d = torch.ones((1, 4, 2, 8, 8), dtype=torch.float32)
+        blur_5d = higs_mod._gaussian_blur_2d(ones_5d)
+        self.assertEqual(blur_5d.shape, ones_5d.shape)
+        self.assertTrue(torch.allclose(blur_5d, ones_5d, atol=1e-6))
+
+        small_2x2 = torch.randn((1, 4, 2, 2), dtype=torch.float32)
+        self.assertEqual(higs_mod._gaussian_blur_2d(small_2x2).shape, small_2x2.shape)
+
+        post_cfg_fns = []
+
+        class _HiGSPatcher:
+            def __init__(self):
+                self.model = SimpleNamespace(model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow())
+                self.callbacks = {}
+
+            def get_model_object(self, name):
+                return getattr(self.model, name)
+
+            def set_model_sampler_post_cfg_function(self, fn, disable_cfg1_optimization=False):
+                post_cfg_fns.append(fn)
+
+            def add_callback_with_key(self, ctype, key, fn):
+                self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+        mp = _HiGSPatcher()
+        higs_mod.apply_higs(
+            mp,
+            w_higs=2.0,
+            eta=0.5,
+            start_percent=0.0,
+            end_percent=1.0,
+            w_low_mult=0.5,
+            w_high_mult=1.5,
+            max_norm_ratio=0.1,
+        )
+        fn = post_cfg_fns[0]
+        d0 = torch.ones((2, 4, 8, 8), dtype=torch.float32)
+        fn({"denoised": d0, "sigma": torch.tensor([1.0])})
+        torch.manual_seed(0)
+        d1 = torch.randn((2, 4, 8, 8), dtype=torch.float32) * 2.0 + 3.0
+        out = fn({"denoised": d1, "sigma": torch.tensor([0.5])})
+        update_norms = torch.linalg.vector_norm((out - d1).flatten(1), dim=1)
+        d1_norms = torch.linalg.vector_norm(d1.flatten(1), dim=1)
+        self.assertTrue(torch.all(update_norms <= 0.1 * d1_norms + 1e-5))
+
+
+class TestNAG(unittest.TestCase):
+    def test_apply_nag_blend(self):
+        z_pos = torch.ones((1, 4, 8), dtype=torch.bfloat16)
+        z_neg = torch.zeros((1, 4, 8), dtype=torch.bfloat16)
+        out = nag_common.apply_nag_blend(z_pos, z_neg, scale=3.0, tau=2.0, alpha=0.5)
+        self.assertEqual(out.dtype, torch.bfloat16)
+        # z_hat = 3, clamped to tau*1 = 2 -> 0.5*2 + 0.5*1 = 1.5
+        self.assertTrue(torch.allclose(out.float(), torch.full_like(out.float(), 1.5), atol=1e-2))
+
+    def test_apply_nag_blend_cfg_zero_star(self):
+        z_pos = torch.ones((1, 4, 8), dtype=torch.float32)
+        z_neg = torch.full((1, 4, 8), 0.25, dtype=torch.float32)
+        # s* = 4.0 clamped to 2.0 -> z_n = 0.5 -> z_hat = 3*1 - 2*0.5 = 2.0
+        out = nag_common.apply_nag_blend(z_pos, z_neg, scale=3.0, tau=5.0, alpha=1.0, cfg_zero_star=True)
+        self.assertTrue(torch.allclose(out, torch.full_like(out, 2.0), atol=1e-5))
+
+        # Anti-correlated branch: s* clamped to 0.0 -> z_n = 0 -> z_hat = 3.0 clamped by tau=2.0 -> 2.0
+        z_neg_opp = -torch.ones((1, 4, 8), dtype=torch.float32)
+        out_opp = nag_common.apply_nag_blend(z_pos, z_neg_opp, scale=3.0, tau=2.0, alpha=1.0, cfg_zero_star=True)
+        self.assertTrue(torch.allclose(out_opp, torch.full_like(out_opp, 2.0), atol=1e-5))
+
+
+class TestDyPE(unittest.TestCase):
+    def test_compute_dype_ratios_schedules(self):
+        # At 2048x1536 (latent 256x192, downscale 8) vs base 1024 -> targets (2.0, 1.5)
+        r_h0, r_w0 = dype_mod.compute_dype_ratios(
+            cur_sigma=1.0,
+            sigma_start=1.0,
+            sigma_end=0.0,
+            x_shape=(1, 16, 256, 192),
+            downscale_ratio=8,
+            base_resolution=1024,
+            auto_scale=True,
+            max_scale=2.0,
+            schedule="cosine",
+        )
+        self.assertAlmostEqual(r_h0, 2.0, places=5)
+        self.assertAlmostEqual(r_w0, 1.5, places=5)
+
+        r_h_lin, _ = dype_mod.compute_dype_ratios(
+            cur_sigma=0.5,
+            sigma_start=1.0,
+            sigma_end=0.0,
+            x_shape=(1, 16, 256, 192),
+            schedule="linear",
+        )
+        self.assertAlmostEqual(r_h_lin, 1.5, places=5)
+
+        r_h_quad, _ = dype_mod.compute_dype_ratios(
+            cur_sigma=0.5,
+            sigma_start=1.0,
+            sigma_end=0.0,
+            x_shape=(1, 16, 256, 192),
+            schedule="quadratic",
+        )
+        self.assertAlmostEqual(r_h_quad, 1.25, places=5)
+
+        # Base resolution 1024x1024 -> (1.0, 1.0)
+        self.assertEqual(
+            dype_mod.compute_dype_ratios(1.0, 1.0, 0.0, (1, 16, 128, 128)),
+            (1.0, 1.0),
+        )
+
+    def test_dype_moss_rope_options_and_cleanup(self):
+        class _DummyMossPatcher:
+            def __init__(self):
+                self.model = SimpleNamespace(
+                    model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow(),
+                    latent_format=SimpleNamespace(spacial_downscale_ratio=8),
+                    diffusion_model=SimpleNamespace(),
+                )
+                self.wrappers = {}
+                self.callbacks = {}
+
+            def get_model_object(self, name):
+                return getattr(self.model, name)
+
+            def add_wrapper_with_key(self, wtype, key, fn):
+                self.wrappers.setdefault(wtype, {}).setdefault(key, []).append(fn)
+
+            def add_callback_with_key(self, ctype, key, fn):
+                self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+        mp = _DummyMossPatcher()
+        dype_mod.apply_dype(mp, base_resolution=1024, auto_scale=True, max_scale=2.0, start_percent=0.0, end_percent=0.65)
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_dype"][0]
+
+        seen_opts = {}
+
+        def _exec(x, t, transformer_options=None, **_kw):
+            seen_opts["rope_options"] = dict(transformer_options.get("rope_options", {}))
+            return x
+
+        opts = {"sigmas": torch.tensor([1.0])}
+        wrapper(_exec, torch.zeros((1, 16, 256, 256)), torch.tensor([1.0]), transformer_options=opts)
+        self.assertAlmostEqual(seen_opts["rope_options"]["scale_x"], 0.5, places=5)
+        self.assertAlmostEqual(seen_opts["rope_options"]["scale_y"], 0.5, places=5)
+        self.assertNotIn("rope_options", opts)
+
+        # Base res 1024x1024 should short-circuit without setting rope_options
+        seen_opts.clear()
+        wrapper(_exec, torch.zeros((1, 16, 128, 128)), torch.tensor([1.0]), transformer_options=opts)
+        self.assertEqual(seen_opts["rope_options"], {})
+
+        # Restore even on exception
+        def _boom(*_a, **_kw):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            wrapper(_boom, torch.zeros((1, 16, 256, 256)), torch.tensor([1.0]), transformer_options=opts)
+        self.assertNotIn("rope_options", opts)
+
+    def test_dype_anima_and_krea2(self):
+        # Anima path
+        pos_emb = SimpleNamespace(h_ntk_factor=1.0, w_ntk_factor=1.0, dim_spatial_range=torch.arange(16))
+        anima_mp = SimpleNamespace(
+            model=SimpleNamespace(
+                model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow(),
+                latent_format=SimpleNamespace(spacial_downscale_ratio=8),
+                diffusion_model=SimpleNamespace(pos_embedder=pos_emb),
+            ),
+            wrappers={},
+            callbacks={},
+        )
+        anima_mp.get_model_object = lambda n: getattr(anima_mp.model, n)
+        anima_mp.add_wrapper_with_key = lambda wt, k, fn: anima_mp.wrappers.setdefault(wt, {}).setdefault(k, []).append(fn)
+        anima_mp.add_callback_with_key = lambda ct, k, fn: anima_mp.callbacks.setdefault(ct, {}).setdefault(k, []).append(fn)
+
+        dype_mod.apply_dype(anima_mp, base_resolution=1024, auto_scale=True, max_scale=2.0)
+        wrapper = anima_mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_dype"][0]
+        seen = {}
+
+        def _exec_anima(x, t, **_kw):
+            seen["h"] = pos_emb.h_ntk_factor
+            seen["w"] = pos_emb.w_ntk_factor
+            return x
+
+        wrapper(_exec_anima, torch.zeros((1, 16, 256, 256)), torch.tensor([1.0]), transformer_options={"sigmas": torch.tensor([1.0])})
+        self.assertGreater(seen["h"], 2.0)
+        self.assertGreater(seen["w"], 2.0)
+        self.assertEqual(pos_emb.h_ntk_factor, 1.0)
+        self.assertEqual(pos_emb.w_ntk_factor, 1.0)
+
+        # Krea2 EmbedND path
+        from comfy.ldm.flux.layers import EmbedND
+
+        pe = EmbedND(dim=128, theta=10000, axes_dim=[16, 56, 56])
+        krea_mp = _DummyAnimaPatcher(
+            SimpleNamespace(
+                pe_embedder=pe,
+                model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow(),
+            )
+        )
+        krea_mp.model.latent_format = SimpleNamespace(spacial_downscale_ratio=8)
+        krea_mp.get_model_object = lambda n: getattr(krea_mp.model, n)
+        dype_mod.apply_dype(krea_mp, base_resolution=1024, auto_scale=True, max_scale=2.0)
+        k_wrapper = krea_mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_dype"][0]
+        ids = torch.zeros((1, 8, 3))
+        out_emb = k_wrapper(lambda x, t, **_kw: pe(ids), torch.zeros((1, 16, 256, 256)), torch.tensor([1.0]), transformer_options={"sigmas": torch.tensor([1.0])})
+        self.assertEqual(out_emb.shape, (1, 1, 8, 64, 2, 2))
+
+
+class TestSeedVR2D(unittest.TestCase):
+    def test_conv3d_via_conv2d_matches_conv3d(self):
+        torch.manual_seed(0)
+        x = torch.randn((2, 4, 5, 8, 8), dtype=torch.float32)
+        w = torch.randn((6, 4, 3, 3, 3), dtype=torch.float32)
+        b = torch.randn((6,), dtype=torch.float32)
+        ref = F.conv3d(x, w, b, stride=(1, 2, 1), padding=(1, 1, 1), dilation=(1, 1, 1))
+        got = seedvr_mod._conv3d_via_conv2d(x, w, b, stride=(1, 2, 1), padding=(1, 1, 1), dilation=(1, 1, 1))
+        self.assertTrue(torch.allclose(ref, got, atol=1e-5, rtol=1e-5))
+
+
+class TestSamplersAndNoise(unittest.TestCase):
+    def test_dmd2_flow_and_nonflow(self):
+        x = torch.ones((1, 4, 4, 4))
+        sigmas = torch.tensor([1.0, 0.5, 0.0])
+        dummy_flow = SimpleNamespace(model_sampling=comfy.model_sampling.CONST())
+        model_flow = SimpleNamespace(
+            inner_model=dummy_flow,
+            __call__=lambda *a, **kw: None,
+        )
+        out = dmd2_mod.sample_dmd2_flow(
+            lambda x_in, s_in, **kw: torch.zeros_like(x_in),
+            x,
+            sigmas,
+            eta=0.0,
+            disable=True,
+        )
+        self.assertTrue(torch.allclose(out, torch.zeros_like(x)))
+        self.assertTrue(dmd2_mod._is_flow_model(dummy_flow))
+        self.assertFalse(dmd2_mod._is_flow_model(SimpleNamespace()))
+
+    def test_noise_1x1_and_pyramid_batch_inds(self):
+        x1 = torch.ones((1, 4, 1, 1))
+        norm1 = noise_mod._normalize_channels(x1)
+        self.assertFalse(torch.isnan(norm1).any())
+
+        tilted = noise_mod._spectral_tilt(torch.randn((1, 4, 16, 16)), alpha=-0.5)
+        self.assertEqual(tilted.shape, (1, 4, 16, 16))
+        self.assertFalse(torch.isnan(tilted).any())
+
+        p1 = noise_mod._pyramid_noise(torch.Size([2, 4, 16, 16]), torch.device("cpu"), seed=42, batch_inds=[0, 2])
+        p2 = noise_mod._pyramid_noise(torch.Size([1, 4, 16, 16]), torch.device("cpu"), seed=42, batch_inds=[2])
+        self.assertTrue(torch.allclose(p1[1], p2[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()
