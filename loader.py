@@ -195,4 +195,6 @@ def load_autoround_base_model(model_path: str, model_name: str):
         parts.append(f"{len(w8_layers)} W8A8 (INT8 WMMA)")
     mode_str = " + ".join(parts) if parts else "0 quantized layers"
     print(f"[AutoRoundDiTLoader] Loaded {mode_str} from {model_name}")
+    from .backends.fused_ops import patch_fused_blocks
+    patch_fused_blocks(diffusion_model)
     return base_model

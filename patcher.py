@@ -185,12 +185,19 @@ class AutoRoundLinear(torch.nn.Module):
                 out.mul_(sc)
         return out
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.qlinear(x)
-        has_runtime_delta = (self._merged_lora is not None) or bool(self.lokr_patches)
+    def needs_bf16_input(self) -> bool:
+        return (self._merged_lora is not None) or bool(self.lokr_patches)
 
-        if has_runtime_delta and out.numel() > 0:
-            x_2d = x.reshape(-1, self.in_features)
+    def can_use_prequant(self, M: int, is_cuda: bool = True) -> bool:
+        fn = getattr(self.qlinear, "can_use_prequant", None)
+        return bool(fn(M, is_cuda)) if fn is not None else False
+
+    def get_m_pad(self, M: int) -> int | None:
+        fn = getattr(self.qlinear, "get_m_pad", None)
+        return fn(M) if fn is not None else None
+
+    def _apply_runtime_adapters(self, out: torch.Tensor, x_2d: torch.Tensor | None) -> torch.Tensor:
+        if x_2d is not None and self.needs_bf16_input() and out.numel() > 0:
             x_bf = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
             can_inplace_out = out.is_contiguous()
             out_2d = out.reshape(-1, self.out_features)
@@ -235,6 +242,22 @@ class AutoRoundLinear(torch.nn.Module):
 
         return self._apply_dora_post(out)
 
+    def forward_prequant(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        x_bf16: torch.Tensor | None,
+        orig_shape,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        out = self.qlinear.forward_prequant(x_int8, x_sc, orig_shape, out_dtype)
+        return self._apply_runtime_adapters(out, x_bf16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.qlinear(x)
+        x_2d = x.reshape(-1, self.in_features) if (self.needs_bf16_input() and out.numel() > 0) else None
+        return self._apply_runtime_adapters(out, x_2d)
+
 
 class _CaptureWeight(torch.Tensor):
     @classmethod
@@ -262,13 +285,32 @@ if _orig_linear_input_act is not None and not getattr(_orig_linear_input_act, "_
         linear, input, act="none", act_weight=None, act_eps=0.0, residual=None, residual_scale=None, *args, **kwargs
     ):
         if isinstance(linear, AutoRoundLinear):
-            if (
-                act == "situ"
-                and linear._merged_lora is None
-                and not linear.lokr_patches
-                and hasattr(linear.qlinear, "forward_situ")
-            ):
-                out = linear._apply_dora_post(linear.qlinear.forward_situ(input))
+            if act == "situ":
+                M = input.numel() // input.shape[-1] if input.numel() > 0 else 0
+                if M > 0 and linear.can_use_prequant(M, input.is_cuda):
+                    from .backends.fused_ops import situ_quant_int8
+                    x_2d = input.reshape(M, input.shape[-1])
+                    if not x_2d.is_contiguous():
+                        x_2d = x_2d.contiguous()
+                    out_dtype = (
+                        input.dtype
+                        if input.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                        else torch.bfloat16
+                    )
+                    x_int8, x_sc, x_bf16 = situ_quant_int8(
+                        x_2d,
+                        return_bf16=linear.needs_bf16_input(),
+                        M_pad=linear.get_m_pad(M),
+                    )
+                    out = linear.forward_prequant(x_int8, x_sc, x_bf16, input.shape[:-1], out_dtype)
+                elif (
+                    not linear.needs_bf16_input()
+                    and hasattr(linear.qlinear, "forward_situ")
+                ):
+                    out = linear._apply_dora_post(linear.qlinear.forward_situ(input))
+                else:
+                    activated = _orig_linear_input_act(_ACT_PROXY, input, act, act_weight, act_eps)
+                    out = linear(activated)
             elif act in ("none", None):
                 out = linear(input)
             else:

@@ -425,6 +425,49 @@ class HipW8A8Linear(torch.nn.Module):
         )
         return out
 
+    def get_m_pad(self, M: int) -> int | None:
+        if _USE_TRITON_W8A8:
+            return None
+        return max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
+
+    def can_use_prequant(self, M: int, is_cuda: bool = True) -> bool:
+        if not is_cuda or M <= 0:
+            return False
+        if _USE_TRITON_W8A8:
+            return True
+        K, N = self.in_features, self.out_features
+        m_pad = self.get_m_pad(M)
+        return (K % 8 == 0) and (N % 8 == 0) and (m_pad, N, K) not in _UNSUPPORTED_INT_MM_SHAPES
+
+    def forward_prequant(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        orig_shape,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        M = x_sc.shape[0]
+        K, N = self.in_features, self.out_features
+        dev = x_int8.device
+        if self.weight.device != dev:
+            w = self.weight.to(dev, non_blocking=True)
+            w_sc = self.weight_scale.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            w, w_sc, bias = self.weight, self.weight_scale, self.bias
+
+        M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
+        out = self._forward_cuda_int8(x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, out_dtype)
+        if out is not None:
+            return out.reshape(*orig_shape, N)
+
+        x_fb = x_int8[:M].to(out_dtype) * x_sc.to(out_dtype).view(-1, 1)
+        w_cast = w.to(out_dtype)
+        sc_cast = w_sc.to(out_dtype)
+        w_deq = w_cast * sc_cast.view(-1, 1) if sc_cast.numel() > 1 else w_cast * sc_cast
+        bias_cast = bias.to(out_dtype) if (bias is not None and bias.dtype != out_dtype) else bias
+        return torch.nn.functional.linear(x_fb, w_deq, bias_cast).reshape(*orig_shape, N)
+
     def forward_situ(self, x: torch.Tensor) -> torch.Tensor:
         expected_in = 2 * self.in_features
         if x.shape[-1] != expected_in:

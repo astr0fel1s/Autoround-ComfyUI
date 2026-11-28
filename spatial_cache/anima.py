@@ -124,12 +124,14 @@ def apply_anima_spatial_cache(
                 cached_delta = bstate["delta_cache"].get(block_idx)
 
                 if active_idx is None or cached_delta is None or cached_delta.shape != x_flat.shape:
+                    x_in = x_flat.detach().clone()
                     out = orig_fn(*args, **kwargs)
-                    update_full_step_cache(bstate, block_idx, out.reshape(B, L, D) - x_flat, taylor_scale)
+                    update_full_step_cache(bstate, block_idx, out.reshape(B, L, D) - x_in, taylor_scale)
                     return out
 
                 m_act = active_idx.numel()
                 x_act = x_flat[:, active_idx, :]
+                x_act_in = x_act.detach().clone()
                 x_act_5d = x_act.reshape(B, 1, m_act, 1, D)
 
                 new_kwargs = dict(kwargs)
@@ -148,7 +150,7 @@ def apply_anima_spatial_cache(
                 else:
                     out_act = orig_fn(x_act_5d, *rest_args, **new_kwargs)
 
-                delta_act = out_act.reshape(B, m_act, D) - x_act
+                delta_act = out_act.reshape(B, m_act, D) - x_act_in
                 updated_delta = update_sparse_step_cache(
                     bstate, block_idx, active_idx, delta_act, taylor_scale, taylor_decay
                 )

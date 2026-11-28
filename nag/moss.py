@@ -1,4 +1,5 @@
 import torch
+import comfy.model_management
 import comfy.ops
 from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
 from comfy.ldm.moss_image.model import (
@@ -6,6 +7,7 @@ from comfy.ldm.moss_image.model import (
     residual,
     rope_split_half,
 )
+from ..backends.fused_ops import moss_fused_norm_qkv, moss_fused_res_norm_ffn_up_gate
 from ..block_patch import install_block_patch
 from .common import align_batch, apply_nag_blend, build_nag_spatial_mask, register_nag_hooks
 
@@ -216,13 +218,21 @@ def apply_moss_nag(
                 pos_txt_len = state["pos_txt_len"]
                 heads = blk.num_heads
 
-                # 1. Positive path prep (mirrors moss_image/model.py)
-                y = modulate(x, blk.norm1, mod, 0, ref)
-                if blk.fused_qkv:
-                    q, k, v = blk.proj["qkv"](y).chunk(3, dim=-1)
+                # 1. Positive path prep (mirrors moss_image/model.py; fused norm+quant when ref is None)
+                qkv = (
+                    moss_fused_norm_qkv(blk, x, mod)
+                    if (ref is None and not comfy.model_management.in_training)
+                    else None
+                )
+                if qkv is not None:
+                    q, k, v = qkv
                 else:
-                    q, k, v = blk.proj["q"](y), blk.proj["k"](y), blk.proj["v"](y)
-                del y
+                    y = modulate(x, blk.norm1, mod, 0, ref)
+                    if blk.fused_qkv:
+                        q, k, v = blk.proj["qkv"](y).chunk(3, dim=-1)
+                    else:
+                        q, k, v = blk.proj["q"](y), blk.proj["k"](y), blk.proj["v"](y)
+                    del y
 
                 q_v = q.view(B, x.shape[1], heads, -1)
                 k_v = k.view(B, x.shape[1], heads, -1)
@@ -386,10 +396,21 @@ def apply_moss_nag(
 
                 del q_roped, k_roped, v
 
-                x = residual(x, blk.proj["o"](z_pos), mod, 2, ref)
+                proj_o_out = blk.proj["o"](z_pos)
                 del z_pos
-                y = modulate(x, blk.norm2, mod, 3, ref)
-                y = blk.proj["ffn_up_gate"](y)
+                res_ffn = (
+                    moss_fused_res_norm_ffn_up_gate(blk, x, proj_o_out, mod)
+                    if (ref is None and not comfy.model_management.in_training)
+                    else None
+                )
+                if res_ffn is not None:
+                    x, y = res_ffn
+                    del proj_o_out
+                else:
+                    x = residual(x, proj_o_out, mod, 2, ref)
+                    del proj_o_out
+                    y = modulate(x, blk.norm2, mod, 3, ref)
+                    y = blk.proj["ffn_up_gate"](y)
                 return residual(x, comfy.ops.linear_input_act(blk.proj["ffn_down"], y, "situ"), mod, 5, ref)
 
             return _patched_block

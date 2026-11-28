@@ -111,7 +111,7 @@ def apply_anima_nag(
                         x, context=context, rope_emb=rope_emb, transformer_options=transformer_options, **kwargs
                     )
 
-                q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb)
+                q, k_pos, v_pos = mod.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
                 q = q.transpose(1, 2)
                 k_pos = k_pos.transpose(1, 2)
                 v_pos = v_pos.transpose(1, 2)

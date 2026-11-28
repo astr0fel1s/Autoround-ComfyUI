@@ -559,6 +559,56 @@ class TritonW4A16Linear(torch.nn.Module):
         w_bf16 = (w.to(torch.bfloat16) - zp_expanded.to(torch.bfloat16)) * scales_expanded
         return w_bf16.t().contiguous()
 
+    def can_use_prequant(self, M: int, is_cuda: bool = True) -> bool:
+        K, N = self.in_features, self.out_features
+        return (
+            _ENABLE_W4A8
+            and is_cuda
+            and M >= 1024
+            and (K % 8 == 0)
+            and (N % 8 == 0)
+            and self.group_size in (64, 128)
+            and (K % self.group_size == 0)
+        )
+
+    def get_m_pad(self, M: int) -> int | None:
+        return None
+
+    def forward_prequant(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        orig_shape,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        M = x_sc.shape[0]
+        K, N = self.in_features, self.out_features
+        dev = x_int8.device
+        if self.qweight.device != dev:
+            qw = self.qweight.to(dev, non_blocking=True)
+            qz = self.qzeros.to(dev, non_blocking=True)
+            sc = self.scales.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
+
+        out = torch.empty((M, N), device=dev, dtype=out_dtype)
+        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
+        _w4a8_gemm_kernel[grid](
+            x_int8, x_sc, qw, qz, sc,
+            bias if bias is not None else out, out,
+            M, N, K, _bucket_m(M),
+            x_int8.stride(0), x_int8.stride(1),
+            qw.stride(0), qw.stride(1),
+            qz.stride(0), qz.stride(1),
+            sc.stride(0), sc.stride(1),
+            out.stride(0), out.stride(1),
+            GROUP_SIZE=self.group_size,
+            HAS_BIAS=(bias is not None),
+            SYM_ZP=self._is_sym_zp(qz),
+        )
+        return out.reshape(*orig_shape, N)
+
     def forward_situ(self, x: torch.Tensor) -> torch.Tensor:
         expected_in = 2 * self.in_features
         if x.shape[-1] != expected_in:
@@ -569,47 +619,16 @@ class TritonW4A16Linear(torch.nn.Module):
             x_2d = x_2d.contiguous()
 
         M = x_2d.shape[0]
-        K = self.in_features
         N = self.out_features
         dev = x_2d.device
         out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
         if M == 0:
             return torch.empty((*orig_shape[:-1], N), device=dev, dtype=out_dtype)
 
-        if (
-            _ENABLE_W4A8
-            and x_2d.is_cuda
-            and M >= 1024
-            and (K % 8 == 0)
-            and (N % 8 == 0)
-            and self.group_size in (64, 128)
-            and (K % self.group_size == 0)
-        ):
-            if self.qweight.device != dev:
-                qw = self.qweight.to(dev, non_blocking=True)
-                qz = self.qzeros.to(dev, non_blocking=True)
-                sc = self.scales.to(dev, non_blocking=True)
-                bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
-            else:
-                qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
-
-            x_int8, x_sc = quantize_situ_int8(x_2d)
-            out = torch.empty((M, N), device=dev, dtype=out_dtype)
-            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
-            _w4a8_gemm_kernel[grid](
-                x_int8, x_sc, qw, qz, sc,
-                bias if bias is not None else x_2d, out,
-                M, N, K, _bucket_m(M),
-                x_int8.stride(0), x_int8.stride(1),
-                qw.stride(0), qw.stride(1),
-                qz.stride(0), qz.stride(1),
-                sc.stride(0), sc.stride(1),
-                out.stride(0), out.stride(1),
-                GROUP_SIZE=self.group_size,
-                HAS_BIAS=(bias is not None),
-                SYM_ZP=self._is_sym_zp(qz),
-            )
-            return out.reshape(*orig_shape[:-1], N)
+        if self.can_use_prequant(M, x_2d.is_cuda):
+            from .fused_ops import situ_quant_int8
+            x_int8, x_sc, _ = situ_quant_int8(x_2d, return_bf16=False, M_pad=None)
+            return self.forward_prequant(x_int8, x_sc, orig_shape[:-1], out_dtype)
 
         hidden, gate = x_2d.chunk(2, dim=-1)
         act = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
