@@ -750,6 +750,733 @@ def res_ln_adaln_quant_int8(
 
 
 # ---------------------------------------------------------------------------
+# 7. Anima fused RMSNorm + 3D Split-Half RoPE
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _rms_norm_rope_split_half_kernel(
+    q_ptr, k_ptr, v_ptr, rope_ptr, qw_ptr, kw_ptr,
+    q_out_ptr, k_out_ptr, v_out_ptr,
+    S, H, D, HALF,
+    stride_qb, stride_qs, stride_qh, stride_qd,
+    stride_kb, stride_ks, stride_kh, stride_kd,
+    stride_vb, stride_vs, stride_vh, stride_vd,
+    stride_rb, stride_rs, stride_rd, stride_ri, stride_rj,
+    stride_ob, stride_os, stride_oh, stride_od,
+    stride_vob, stride_vos, stride_voh, stride_vod,
+    eps,
+    HAS_V: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+):
+    bs = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    b = bs // S
+    s = bs % S
+
+    offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = offs_h < H
+    offs_d = tl.arange(0, BLOCK_HALF)
+    d_mask = offs_d < HALF
+    mask_2d = h_mask[:, None] & d_mask[None, :]
+
+    rope_base = rope_ptr + b * stride_rb + s * stride_rs + offs_d * stride_rd
+    r00 = tl.load(rope_base, mask=d_mask, other=1.0).to(tl.float32)
+    r01 = tl.load(rope_base + stride_rj, mask=d_mask, other=0.0).to(tl.float32)
+    r10 = tl.load(rope_base + stride_ri, mask=d_mask, other=0.0).to(tl.float32)
+    r11 = tl.load(rope_base + stride_ri + stride_rj, mask=d_mask, other=1.0).to(tl.float32)
+
+    qw0 = tl.load(qw_ptr + offs_d, mask=d_mask, other=1.0).to(tl.float32)
+    qw1 = tl.load(qw_ptr + HALF + offs_d, mask=d_mask, other=1.0).to(tl.float32)
+    kw0 = tl.load(kw_ptr + offs_d, mask=d_mask, other=1.0).to(tl.float32)
+    kw1 = tl.load(kw_ptr + HALF + offs_d, mask=d_mask, other=1.0).to(tl.float32)
+
+    q_base = q_ptr + b * stride_qb + s * stride_qs + offs_h[:, None] * stride_qh
+    q0 = tl.load(q_base + offs_d[None, :] * stride_qd, mask=mask_2d, other=0.0).to(tl.float32)
+    q1 = tl.load(q_base + (HALF + offs_d[None, :]) * stride_qd, mask=mask_2d, other=0.0).to(tl.float32)
+    inv_rms_q = tl.rsqrt(tl.sum(q0 * q0 + q1 * q1, axis=1) / D + eps)[:, None]
+    qn0 = q0 * inv_rms_q * qw0[None, :]
+    qn1 = q1 * inv_rms_q * qw1[None, :]
+    qo0 = qn0 * r00[None, :] + qn1 * r01[None, :]
+    qo1 = qn1 * r11[None, :] + qn0 * r10[None, :]
+    qo_base = q_out_ptr + b * stride_ob + s * stride_os + offs_h[:, None] * stride_oh
+    tl.store(qo_base + offs_d[None, :] * stride_od, qo0.to(q_out_ptr.dtype.element_ty), mask=mask_2d)
+    tl.store(qo_base + (HALF + offs_d[None, :]) * stride_od, qo1.to(q_out_ptr.dtype.element_ty), mask=mask_2d)
+
+    k_base = k_ptr + b * stride_kb + s * stride_ks + offs_h[:, None] * stride_kh
+    k0 = tl.load(k_base + offs_d[None, :] * stride_kd, mask=mask_2d, other=0.0).to(tl.float32)
+    k1 = tl.load(k_base + (HALF + offs_d[None, :]) * stride_kd, mask=mask_2d, other=0.0).to(tl.float32)
+    inv_rms_k = tl.rsqrt(tl.sum(k0 * k0 + k1 * k1, axis=1) / D + eps)[:, None]
+    kn0 = k0 * inv_rms_k * kw0[None, :]
+    kn1 = k1 * inv_rms_k * kw1[None, :]
+    ko0 = kn0 * r00[None, :] + kn1 * r01[None, :]
+    ko1 = kn1 * r11[None, :] + kn0 * r10[None, :]
+    ko_base = k_out_ptr + b * stride_ob + s * stride_os + offs_h[:, None] * stride_oh
+    tl.store(ko_base + offs_d[None, :] * stride_od, ko0.to(k_out_ptr.dtype.element_ty), mask=mask_2d)
+    tl.store(ko_base + (HALF + offs_d[None, :]) * stride_od, ko1.to(k_out_ptr.dtype.element_ty), mask=mask_2d)
+
+    if HAS_V:
+        v_base = v_ptr + b * stride_vb + s * stride_vs + offs_h[:, None] * stride_vh
+        v0 = tl.load(v_base + offs_d[None, :] * stride_vd, mask=mask_2d, other=0.0)
+        v1 = tl.load(v_base + (HALF + offs_d[None, :]) * stride_vd, mask=mask_2d, other=0.0)
+        vo_base = v_out_ptr + b * stride_vob + s * stride_vos + offs_h[:, None] * stride_voh
+        tl.store(vo_base + offs_d[None, :] * stride_vod, v0.to(v_out_ptr.dtype.element_ty), mask=mask_2d)
+        tl.store(vo_base + (HALF + offs_d[None, :]) * stride_vod, v1.to(v_out_ptr.dtype.element_ty), mask=mask_2d)
+
+
+def rms_norm_rope_split_half(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    rope_emb: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float = 1e-6,
+    output_bhsd: bool = False,
+    v: torch.Tensor | None = None,
+):
+    B, S, H, D = q.shape
+    if not q.is_cuda or D % 2 != 0 or D > 256 or q.shape != k.shape or (v is not None and v.shape != q.shape):
+        import comfy.quant_ops
+        q_o, k_o = comfy.quant_ops.ck.rms_rope_split_half(q, k, rope_emb, q_weight, k_weight, eps)
+        if output_bhsd:
+            q_o = q_o.transpose(1, 2).contiguous()
+            k_o = k_o.transpose(1, 2).contiguous()
+            if v is not None:
+                return q_o, k_o, v.transpose(1, 2).contiguous()
+        elif v is not None:
+            return q_o, k_o, v
+        return q_o, k_o
+
+    if rope_emb.ndim == 6:
+        rope_5d = rope_emb.squeeze(2)
+    elif rope_emb.ndim == 5:
+        rope_5d = rope_emb
+    elif rope_emb.ndim == 4:
+        rope_5d = rope_emb.unsqueeze(0)
+    else:
+        raise ValueError(f"Unsupported rope_emb ndim={rope_emb.ndim}, shape={tuple(rope_emb.shape)}")
+
+    if rope_5d.device != q.device:
+        rope_5d = rope_5d.to(q.device, non_blocking=True)
+    qw = q_weight.reshape(-1)
+    kw = k_weight.reshape(-1)
+    if qw.device != q.device:
+        qw = qw.to(q.device, non_blocking=True)
+    if kw.device != q.device:
+        kw = kw.to(q.device, non_blocking=True)
+    if not qw.is_contiguous():
+        qw = qw.contiguous()
+    if not kw.is_contiguous():
+        kw = kw.contiguous()
+
+    if output_bhsd:
+        q_out = torch.empty((B, H, S, D), device=q.device, dtype=q.dtype)
+        k_out = torch.empty((B, H, S, D), device=k.device, dtype=k.dtype)
+        stride_ob, stride_os, stride_oh, stride_od = q_out.stride(0), q_out.stride(2), q_out.stride(1), q_out.stride(3)
+        if v is not None:
+            v_out = torch.empty((B, H, S, D), device=v.device, dtype=v.dtype)
+            stride_vob, stride_vos, stride_voh, stride_vod = v_out.stride(0), v_out.stride(2), v_out.stride(1), v_out.stride(3)
+        else:
+            v_out = q_out
+            stride_vob = stride_vos = stride_voh = stride_vod = 0
+    else:
+        q_out = torch.empty((B, S, H, D), device=q.device, dtype=q.dtype)
+        k_out = torch.empty((B, S, H, D), device=k.device, dtype=k.dtype)
+        stride_ob, stride_os, stride_oh, stride_od = q_out.stride()
+        if v is not None:
+            v_out = torch.empty((B, S, H, D), device=v.device, dtype=v.dtype)
+            stride_vob, stride_vos, stride_voh, stride_vod = v_out.stride()
+        else:
+            v_out = q_out
+            stride_vob = stride_vos = stride_voh = stride_vod = 0
+
+    v_arg = v if v is not None else q
+    stride_vb, stride_vs, stride_vh, stride_vd = v_arg.stride()
+    stride_rb = 0 if rope_5d.shape[0] == 1 else rope_5d.stride(0)
+    half = D // 2
+    block_half = max(16, triton.next_power_of_2(half))
+    block_h = min(max(1, triton.next_power_of_2(H)), 16)
+    grid = (B * S, triton.cdiv(H, block_h))
+
+    _rms_norm_rope_split_half_kernel[grid](
+        q, k, v_arg, rope_5d, qw, kw,
+        q_out, k_out, v_out,
+        S, H, D, half,
+        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+        k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+        stride_vb, stride_vs, stride_vh, stride_vd,
+        stride_rb, rope_5d.stride(1), rope_5d.stride(2), rope_5d.stride(3), rope_5d.stride(4),
+        stride_ob, stride_os, stride_oh, stride_od,
+        stride_vob, stride_vos, stride_voh, stride_vod,
+        float(eps),
+        HAS_V=(v is not None),
+        BLOCK_H=block_h,
+        BLOCK_HALF=block_half,
+        num_warps=4,
+    )
+    if v is not None:
+        return q_out, k_out, v_out
+    return q_out, k_out
+
+
+# ---------------------------------------------------------------------------
+# 8. High-Res VAE GroupNorm + SiLU & RMSNorm2D + SiLU
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _gn_single_pass_kernel(
+    x_ptr, w_ptr, b_ptr, out_ptr,
+    G, C_per_g, S, T_eff,
+    stride_xb, stride_xc, stride_xt,
+    stride_ob, stride_oc, stride_ot,
+    eps,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    ACT_SILU: tl.constexpr,
+    BLOCK_ELEMS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    n = pid // G
+    g = pid % G
+    b = n // T_eff
+    t = n % T_eff
+
+    offs = tl.arange(0, BLOCK_ELEMS)
+    total = C_per_g * S
+    mask = offs < total
+    c_off = offs // S
+    s_off = offs % S
+    c = g * C_per_g + c_off
+
+    x_ptrs = x_ptr + b * stride_xb + t * stride_xt + c * stride_xc + s_off
+    vals = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(vals, axis=0) / total
+    diff = tl.where(mask, vals - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / total
+    inv_std = tl.rsqrt(var + eps)
+
+    w = tl.load(w_ptr + c, mask=mask, other=1.0).to(tl.float32) if HAS_WEIGHT else 1.0
+    bias = tl.load(b_ptr + c, mask=mask, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+    y = diff * inv_std * w + bias
+    if ACT_SILU:
+        y = y * tl.sigmoid(y)
+    out_ptrs = out_ptr + b * stride_ob + t * stride_ot + c * stride_oc + s_off
+    tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _gn_stats_partial_kernel(
+    x_ptr, part_mean_ptr, part_m2_ptr, part_cnt_ptr,
+    G, C_per_g, S, T_eff, NUM_CHUNKS,
+    stride_xb, stride_xc, stride_xt,
+    BLOCK_S: tl.constexpr,
+):
+    pid_ng = tl.program_id(0)
+    pid_chunk = tl.program_id(1)
+    n = pid_ng // G
+    g = pid_ng % G
+    b = n // T_eff
+    t = n % T_eff
+
+    chunk_size = tl.cdiv(S, NUM_CHUNKS)
+    s_start = pid_chunk * chunk_size
+    s_end = tl.minimum(S, s_start + chunk_size)
+
+    mean_acc = 0.0
+    m2_acc = 0.0
+    cnt_acc = 0.0
+
+    for c_off in range(0, C_per_g):
+        c = g * C_per_g + c_off
+        row_ptr = x_ptr + b * stride_xb + t * stride_xt + c * stride_xc
+        for s in range(s_start, s_end, BLOCK_S):
+            offs_s = s + tl.arange(0, BLOCK_S)
+            mask = offs_s < s_end
+            vals = tl.load(row_ptr + offs_s, mask=mask, other=0.0).to(tl.float32)
+            cnt_tile = tl.sum(mask.to(tl.float32), axis=0)
+            if cnt_tile > 0.0:
+                mean_tile = tl.sum(vals, axis=0) / cnt_tile
+                diff = tl.where(mask, vals - mean_tile, 0.0)
+                m2_tile = tl.sum(diff * diff, axis=0)
+                new_cnt = cnt_acc + cnt_tile
+                delta = mean_tile - mean_acc
+                mean_acc = mean_acc + delta * (cnt_tile / new_cnt)
+                m2_acc = m2_acc + m2_tile + delta * delta * (cnt_acc * cnt_tile / new_cnt)
+                cnt_acc = new_cnt
+
+    out_idx = pid_ng * NUM_CHUNKS + pid_chunk
+    tl.store(part_mean_ptr + out_idx, mean_acc)
+    tl.store(part_m2_ptr + out_idx, m2_acc)
+    tl.store(part_cnt_ptr + out_idx, cnt_acc)
+
+
+@triton.jit
+def _gn_stats_reduce_kernel(
+    part_mean_ptr, part_m2_ptr, part_cnt_ptr, mean_out_ptr, inv_std_out_ptr,
+    NUM_CHUNKS, eps,
+    BLOCK_CHUNKS: tl.constexpr,
+):
+    pid_ng = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_CHUNKS)
+    mask = offs < NUM_CHUNKS
+    base = pid_ng * NUM_CHUNKS
+    m = tl.load(part_mean_ptr + base + offs, mask=mask, other=0.0)
+    m2 = tl.load(part_m2_ptr + base + offs, mask=mask, other=0.0)
+    cnt = tl.load(part_cnt_ptr + base + offs, mask=mask, other=0.0)
+
+    tot_cnt = tl.sum(cnt, axis=0)
+    tot_mean = tl.sum(m * cnt, axis=0) / tl.maximum(tot_cnt, 1.0)
+    diff = tl.where(mask & (cnt > 0.0), m - tot_mean, 0.0)
+    tot_m2 = tl.sum(m2 + cnt * diff * diff, axis=0)
+    var = tot_m2 / tl.maximum(tot_cnt, 1.0)
+    inv_std = tl.rsqrt(var + eps)
+    tl.store(mean_out_ptr + pid_ng, tot_mean)
+    tl.store(inv_std_out_ptr + pid_ng, inv_std)
+
+
+@triton.jit
+def _gn_apply_silu_kernel(
+    x_ptr, w_ptr, b_ptr, mean_ptr, inv_std_ptr, out_ptr,
+    C, G, C_per_g, S, T_eff, NUM_CHUNKS,
+    stride_xb, stride_xc, stride_xt,
+    stride_ob, stride_oc, stride_ot,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    ACT_SILU: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    pid_nc = tl.program_id(0)
+    pid_chunk = tl.program_id(1)
+    n = pid_nc // C
+    c = pid_nc % C
+    g = c // C_per_g
+    b = n // T_eff
+    t = n % T_eff
+
+    mean = tl.load(mean_ptr + n * G + g)
+    inv_std = tl.load(inv_std_ptr + n * G + g)
+    w = tl.load(w_ptr + c).to(tl.float32) if HAS_WEIGHT else 1.0
+    bias = tl.load(b_ptr + c).to(tl.float32) if HAS_BIAS else 0.0
+    a = inv_std * w
+    d = bias - mean * a
+
+    x_base = x_ptr + b * stride_xb + t * stride_xt + c * stride_xc
+    out_base = out_ptr + b * stride_ob + t * stride_ot + c * stride_oc
+    chunk_size = tl.cdiv(S, NUM_CHUNKS)
+    s_start = pid_chunk * chunk_size
+    s_end = tl.minimum(S, s_start + chunk_size)
+
+    for s in range(s_start, s_end, BLOCK_S):
+        offs_s = s + tl.arange(0, BLOCK_S)
+        mask = offs_s < s_end
+        xv = tl.load(x_base + offs_s, mask=mask, other=0.0).to(tl.float32)
+        yv = xv * a + d
+        if ACT_SILU:
+            yv = yv * tl.sigmoid(yv)
+        tl.store(out_base + offs_s, yv.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def group_norm_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    num_groups: int,
+    eps: float = 1e-6,
+    act_silu: bool = True,
+    per_frame: bool = False,
+) -> torch.Tensor:
+    if not x.is_cuda:
+        import torch.nn.functional as F
+        if x.ndim == 5 and per_frame:
+            b, c, t, h, w = x.shape
+            x_2d = x.transpose(1, 2).reshape(b * t, c, h, w)
+            y = F.group_norm(x_2d, num_groups, weight, bias, eps)
+            y = y.reshape(b, t, c, h, w).transpose(1, 2)
+        else:
+            y = F.group_norm(x, num_groups, weight, bias, eps)
+        return F.silu(y) if act_silu else y
+
+    dev = x.device
+    if x.ndim == 5 and per_frame:
+        B, C, T, H, W = x.shape
+        if x.stride(4) != 1 or x.stride(3) != W:
+            x = x.contiguous()
+        T_eff = T
+        N = B * T
+        S = H * W
+        out = torch.empty(x.shape, device=dev, dtype=x.dtype)
+        stride_xb, stride_xc, stride_xt = x.stride(0), x.stride(1), x.stride(2)
+        stride_ob, stride_oc, stride_ot = out.stride(0), out.stride(1), out.stride(2)
+    else:
+        B, C = x.shape[0], x.shape[1]
+        T_eff = 1
+        N = B
+        S = x.numel() // (B * C)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        out = torch.empty_like(x)
+        stride_xb, stride_xc, stride_xt = C * S, S, 0
+        stride_ob, stride_oc, stride_ot = C * S, S, 0
+
+    C_per_g = C // num_groups
+    has_w = weight is not None
+    has_b = bias is not None
+    w_1d = weight.reshape(-1).to(dev, non_blocking=True).contiguous() if has_w else x
+    b_1d = bias.reshape(-1).to(dev, non_blocking=True).contiguous() if has_b else x
+
+    if C_per_g * S <= 8192:
+        block_elems = max(128, triton.next_power_of_2(C_per_g * S))
+        _gn_single_pass_kernel[(N * num_groups,)](
+            x, w_1d, b_1d, out,
+            num_groups, C_per_g, S, T_eff,
+            stride_xb, stride_xc, stride_xt,
+            stride_ob, stride_oc, stride_ot,
+            float(eps),
+            HAS_WEIGHT=has_w,
+            HAS_BIAS=has_b,
+            ACT_SILU=act_silu,
+            BLOCK_ELEMS=block_elems,
+            num_warps=4,
+        )
+        return out
+
+    num_chunks = min(64, triton.cdiv(S, 1024))
+    ng_total = N * num_groups
+    part_mean = torch.empty((ng_total, num_chunks), device=dev, dtype=torch.float32)
+    part_m2 = torch.empty((ng_total, num_chunks), device=dev, dtype=torch.float32)
+    part_cnt = torch.empty((ng_total, num_chunks), device=dev, dtype=torch.float32)
+    _gn_stats_partial_kernel[(ng_total, num_chunks)](
+        x, part_mean, part_m2, part_cnt,
+        num_groups, C_per_g, S, T_eff, num_chunks,
+        stride_xb, stride_xc, stride_xt,
+        BLOCK_S=1024,
+        num_warps=4,
+    )
+
+    mean_out = torch.empty((ng_total,), device=dev, dtype=torch.float32)
+    inv_std_out = torch.empty((ng_total,), device=dev, dtype=torch.float32)
+    _gn_stats_reduce_kernel[(ng_total,)](
+        part_mean, part_m2, part_cnt, mean_out, inv_std_out,
+        num_chunks, float(eps),
+        BLOCK_CHUNKS=64,
+        num_warps=4,
+    )
+
+    apply_chunks = min(64, triton.cdiv(S, 4096))
+    _gn_apply_silu_kernel[(N * C, apply_chunks)](
+        x, w_1d, b_1d, mean_out, inv_std_out, out,
+        C, num_groups, C_per_g, S, T_eff, apply_chunks,
+        stride_xb, stride_xc, stride_xt,
+        stride_ob, stride_oc, stride_ot,
+        HAS_WEIGHT=has_w,
+        HAS_BIAS=has_b,
+        ACT_SILU=act_silu,
+        BLOCK_S=1024,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _rms_norm_channel_silu_kernel(
+    x_ptr, w_ptr, b_ptr, out_ptr,
+    C, S, eps,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    ACT_SILU: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    s_mask = offs_s < S
+    base_b = b * C * S
+
+    sum_sq = tl.zeros((BLOCK_S,), dtype=tl.float32)
+    for c0 in range(0, C, BLOCK_C):
+        offs_c = c0 + tl.arange(0, BLOCK_C)
+        mask = (offs_c[:, None] < C) & s_mask[None, :]
+        x_tile = tl.load(x_ptr + base_b + offs_c[:, None] * S + offs_s[None, :], mask=mask, other=0.0).to(tl.float32)
+        sum_sq += tl.sum(x_tile * x_tile, axis=0)
+
+    inv_rms = tl.rsqrt(sum_sq / C + eps)
+
+    for c0 in range(0, C, BLOCK_C):
+        offs_c = c0 + tl.arange(0, BLOCK_C)
+        c_mask = offs_c < C
+        mask = c_mask[:, None] & s_mask[None, :]
+        x_tile = tl.load(x_ptr + base_b + offs_c[:, None] * S + offs_s[None, :], mask=mask, other=0.0).to(tl.float32)
+        if HAS_WEIGHT:
+            w_vec = tl.load(w_ptr + offs_c, mask=c_mask, other=1.0).to(tl.float32)
+            y = x_tile * inv_rms[None, :] * w_vec[:, None]
+        else:
+            y = x_tile * inv_rms[None, :]
+        if HAS_BIAS:
+            b_vec = tl.load(b_ptr + offs_c, mask=c_mask, other=0.0).to(tl.float32)
+            y = y + b_vec[:, None]
+        if ACT_SILU:
+            y = y * tl.sigmoid(y)
+        tl.store(out_ptr + base_b + offs_c[:, None] * S + offs_s[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def rms_norm_channel_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    act_silu: bool = True,
+) -> torch.Tensor:
+    if not x.is_cuda:
+        import torch.nn.functional as F
+        xf = x.float()
+        y = xf * torch.rsqrt(xf.pow(2).mean(dim=1, keepdim=True) + eps)
+        if weight is not None:
+            y = y * weight.to(device=x.device, dtype=torch.float32).reshape(1, -1, *([1] * (x.ndim - 2)))
+        if bias is not None:
+            y = y + bias.to(device=x.device, dtype=torch.float32).reshape(1, -1, *([1] * (x.ndim - 2)))
+        y = y.to(x.dtype)
+        return F.silu(y) if act_silu else y
+
+    dev = x.device
+    B, C = x.shape[0], x.shape[1]
+    S = x.numel() // (B * C)
+    if not x.is_contiguous():
+        x = x.contiguous()
+    out = torch.empty_like(x)
+    has_w = weight is not None
+    has_b = bias is not None
+    w_1d = weight.reshape(-1).to(dev, non_blocking=True).contiguous() if has_w else x
+    b_1d = bias.reshape(-1).to(dev, non_blocking=True).contiguous() if has_b else x
+
+    block_s = 64
+    block_c = 16
+    grid = (B, triton.cdiv(S, block_s))
+    _rms_norm_channel_silu_kernel[grid](
+        x, w_1d, b_1d, out,
+        C, S, float(eps),
+        HAS_WEIGHT=has_w,
+        HAS_BIAS=has_b,
+        ACT_SILU=act_silu,
+        BLOCK_S=block_s,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Block-level fused dispatch helpers for MOSS, Anima & VAEs
+# ---------------------------------------------------------------------------
+
+def clear_fused_caches(diffusion_model):
+    """Clear per-pass step caches and horizontal QKV fusion buffers on a diffusion model."""
+    if diffusion_model is None:
+        return
+    for attr in ("_autoround_txt_cache", "_autoround_pos_kv_cache", "_autoround_ctx_cache"):
+        val = getattr(diffusion_model, attr, None)
+        if isinstance(val, list) or isinstance(val, dict):
+            val.clear()
+    diffusion_model._autoround_active_kv_ctx = None
+    diffusion_model._autoround_active_kv_bucket = None
+    for blk in getattr(diffusion_model, "blocks", ()) or ():
+        sa = getattr(blk, "self_attn", None)
+        if sa is not None and hasattr(sa, "_autoround_fused_qkv"):
+            sa._autoround_fused_qkv = None
+
+
+def bump_fused_weight_epoch(diffusion_model):
+    """Invalidate step caches after LoRA/weight patch changes."""
+    if diffusion_model is None:
+        return
+    diffusion_model._autoround_weight_epoch = getattr(diffusion_model, "_autoround_weight_epoch", 0) + 1
+    clear_fused_caches(diffusion_model)
+
+
+def _linear_weight_sig(lin) -> tuple:
+    from ..patcher import AutoRoundLinear
+    if isinstance(lin, AutoRoundLinear):
+        ql = lin.qlinear
+        w_t = getattr(ql, "weight", getattr(ql, "qweight", None))
+        w_ptr = w_t.data_ptr() if w_t is not None else 0
+        lora_ptr = lin._merged_lora[0].data_ptr() if lin._merged_lora is not None else 0
+        dora_ptr = lin._dora_scale.data_ptr() if lin._dora_scale is not None else 0
+        return (w_ptr, lora_ptr, dora_ptr, len(lin.lokr_patches), len(lin.dense_patches))
+    w = getattr(lin, "weight", None)
+    return (w.data_ptr() if torch.is_tensor(w) else 0,)
+
+
+def _self_attn_fused_qkv_prequant(amod, x_i8, x_sc, x_bf, orig_shape, out_dtype: torch.dtype):
+    from ..patcher import AutoRoundLinear
+    from .w8a8_hip import HipW8A8Linear
+    from .w4a16_triton import TritonW4A16Linear, _w4a8_gemm_kernel, _bucket_m
+
+    q_ar, k_ar, v_ar = amod.q_proj, amod.k_proj, amod.v_proj
+    if not (isinstance(q_ar, AutoRoundLinear) and isinstance(k_ar, AutoRoundLinear) and isinstance(v_ar, AutoRoundLinear)):
+        return None
+    q_ql, k_ql, v_ql = q_ar.qlinear, k_ar.qlinear, v_ar.qlinear
+    if type(q_ql) is not type(k_ql) or type(q_ql) is not type(v_ql):
+        return None
+    if not isinstance(q_ql, (HipW8A8Linear, TritonW4A16Linear)):
+        return None
+    K = q_ar.in_features
+    N = q_ar.out_features
+    if (
+        k_ar.in_features != K or v_ar.in_features != K
+        or k_ar.out_features != N or v_ar.out_features != N
+        or q_ar.bias is not None or k_ar.bias is not None or v_ar.bias is not None
+        or q_ar.lokr_patches or k_ar.lokr_patches or v_ar.lokr_patches
+    ):
+        return None
+
+    dev = x_i8.device
+    M = x_sc.shape[0]
+    lora_sig = tuple(
+        (m._merged_lora[0].data_ptr(), m._merged_lora[1].data_ptr()) if m._merged_lora is not None else None
+        for m in (q_ar, k_ar, v_ar)
+    )
+    dora_sig = tuple(
+        m._dora_scale.data_ptr() if m._dora_scale is not None else None
+        for m in (q_ar, k_ar, v_ar)
+    )
+
+    if isinstance(q_ql, HipW8A8Linear):
+        if q_ql.weight.device != dev or k_ql.weight.device != dev or v_ql.weight.device != dev:
+            return None
+        w_sig = (q_ql.weight.data_ptr(), k_ql.weight.data_ptr(), v_ql.weight.data_ptr(), dev, lora_sig, dora_sig)
+        cache = getattr(amod, "_autoround_fused_qkv", None)
+        if cache is None or cache["sig"] != w_sig:
+            w_qkv = torch.cat([q_ql.weight, k_ql.weight, v_ql.weight], dim=0)
+            sc_qkv = torch.cat([q_ql.weight_scale, k_ql.weight_scale, v_ql.weight_scale], dim=0)
+            # Rebind individual weight/scale buffers to views of w_qkv/sc_qkv for 0 extra VRAM
+            for idx_b, ql in enumerate((q_ql, k_ql, v_ql)):
+                ql._buffers["weight"] = w_qkv[idx_b * N : (idx_b + 1) * N]
+                ql._buffers["weight_scale"] = sc_qkv[idx_b * N : (idx_b + 1) * N]
+            w_sig = (q_ql.weight.data_ptr(), k_ql.weight.data_ptr(), v_ql.weight.data_ptr(), dev, lora_sig, dora_sig)
+            down_cat = None
+            up_slices = None
+            if any(m._merged_lora is not None for m in (q_ar, k_ar, v_ar)):
+                downs = []
+                up_slices = []
+                off = 0
+                for m in (q_ar, k_ar, v_ar):
+                    if m._merged_lora is not None:
+                        d_t, u_t = m._merged_lora
+                        if d_t.device != dev:
+                            d_t = d_t.to(dev)
+                            u_t = u_t.to(dev)
+                        r = d_t.shape[1]
+                        downs.append(d_t)
+                        up_slices.append((off, off + r, u_t))
+                        off += r
+                    else:
+                        up_slices.append(None)
+                down_cat = torch.cat(downs, dim=1).contiguous()
+            dora_cat = None
+            if any(m._dora_scale is not None for m in (q_ar, k_ar, v_ar)):
+                dora_cat = torch.cat([
+                    (m._dora_scale.to(device=dev, dtype=out_dtype).reshape(-1)
+                     if m._dora_scale is not None
+                     else torch.ones((N,), device=dev, dtype=out_dtype))
+                    for m in (q_ar, k_ar, v_ar)
+                ], dim=0)
+            cache = {
+                "sig": w_sig, "kind": "w8", "w_qkv": w_qkv, "sc_qkv": sc_qkv,
+                "down_cat": down_cat, "up_slices": up_slices, "dora_cat": dora_cat,
+            }
+            amod._autoround_fused_qkv = cache
+
+        M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
+        out_2d = q_ql._forward_cuda_int8(
+            x_i8, x_sc, cache["w_qkv"], cache["sc_qkv"], None, M, 3 * N, K, M_pad, out_dtype
+        )
+        if out_2d is None:
+            return None
+    else:
+        if q_ql.group_size != k_ql.group_size or q_ql.group_size != v_ql.group_size:
+            return None
+        if q_ql.qweight.device != dev or k_ql.qweight.device != dev or v_ql.qweight.device != dev:
+            return None
+        w_sig = (q_ql.qweight.data_ptr(), k_ql.qweight.data_ptr(), v_ql.qweight.data_ptr(), dev, lora_sig, dora_sig)
+        cache = getattr(amod, "_autoround_fused_qkv", None)
+        if cache is None or cache["sig"] != w_sig:
+            qw_qkv = torch.cat([q_ql.qweight, k_ql.qweight, v_ql.qweight], dim=1).contiguous()
+            qz_qkv = torch.cat([q_ql.qzeros, k_ql.qzeros, v_ql.qzeros], dim=1).contiguous()
+            sc_qkv = torch.cat([q_ql.scales, k_ql.scales, v_ql.scales], dim=1).contiguous()
+            sym_zp = q_ql._is_sym_zp(q_ql.qzeros) and k_ql._is_sym_zp(k_ql.qzeros) and v_ql._is_sym_zp(v_ql.qzeros)
+            down_cat = None
+            up_slices = None
+            if any(m._merged_lora is not None for m in (q_ar, k_ar, v_ar)):
+                downs = []
+                up_slices = []
+                off = 0
+                for m in (q_ar, k_ar, v_ar):
+                    if m._merged_lora is not None:
+                        d_t, u_t = m._merged_lora
+                        if d_t.device != dev:
+                            d_t = d_t.to(dev)
+                            u_t = u_t.to(dev)
+                        r = d_t.shape[1]
+                        downs.append(d_t)
+                        up_slices.append((off, off + r, u_t))
+                        off += r
+                    else:
+                        up_slices.append(None)
+                down_cat = torch.cat(downs, dim=1).contiguous()
+            dora_cat = None
+            if any(m._dora_scale is not None for m in (q_ar, k_ar, v_ar)):
+                dora_cat = torch.cat([
+                    (m._dora_scale.to(device=dev, dtype=out_dtype).reshape(-1)
+                     if m._dora_scale is not None
+                     else torch.ones((N,), device=dev, dtype=out_dtype))
+                    for m in (q_ar, k_ar, v_ar)
+                ], dim=0)
+            cache = {
+                "sig": w_sig, "kind": "w4", "qw": qw_qkv, "qz": qz_qkv, "sc": sc_qkv, "sym_zp": sym_zp,
+                "down_cat": down_cat, "up_slices": up_slices, "dora_cat": dora_cat,
+            }
+            amod._autoround_fused_qkv = cache
+
+        out_2d = torch.empty((M, 3 * N), device=dev, dtype=out_dtype)
+        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(3 * N, META["BLOCK_N"]),)
+        _w4a8_gemm_kernel[grid](
+            x_i8, x_sc, cache["qw"], cache["qz"], cache["sc"],
+            out_2d, out_2d,
+            M, 3 * N, K, _bucket_m(M),
+            x_i8.stride(0), x_i8.stride(1),
+            cache["qw"].stride(0), cache["qw"].stride(1),
+            cache["qz"].stride(0), cache["qz"].stride(1),
+            cache["sc"].stride(0), cache["sc"].stride(1),
+            out_2d.stride(0), out_2d.stride(1),
+            GROUP_SIZE=q_ql.group_size,
+            HAS_BIAS=False,
+            SYM_ZP=cache["sym_zp"],
+        )
+
+    if cache["down_cat"] is not None and x_bf is not None and M > 0:
+        x_b = x_bf if x_bf.dtype == torch.bfloat16 else x_bf.to(torch.bfloat16)
+        h_all = x_b @ cache["down_cat"]
+        for i, sl in enumerate(cache["up_slices"]):
+            if sl is None:
+                continue
+            r0, r1, u_t = sl
+            out_slice = out_2d[:, i * N : (i + 1) * N]
+            h_i = h_all[:, r0:r1]
+            if out_dtype == torch.bfloat16 and u_t.dtype == torch.bfloat16:
+                out_slice.addmm_(h_i, u_t)
+            else:
+                out_slice.add_((h_i @ u_t).to(out_dtype))
+
+    if cache["dora_cat"] is not None:
+        d_sc = cache["dora_cat"]
+        if d_sc.dtype != out_dtype:
+            d_sc = d_sc.to(out_dtype)
+        out_2d.mul_(d_sc)
+
+    return out_2d.reshape(*orig_shape, 3, amod.n_heads, amod.head_dim)
+
+
+# ---------------------------------------------------------------------------
 # Block-level fused dispatch helpers for MOSS & Anima
 # ---------------------------------------------------------------------------
 
@@ -874,27 +1601,189 @@ def _patch_moss_blocks(dm):
         block.forward = _make_moss_fused(block, orig_forward)
 
 
+def _tensor_version(t: torch.Tensor | None) -> int:
+    if t is None:
+        return -1
+    if t.is_inference():
+        return -2
+    return t._version
+
+
 def _patch_anima_blocks(dm):
     from einops import rearrange
-    from comfy.ldm.modules.attention import AttentionTensorContainer
     import comfy.model_management
     import comfy.ops
     import comfy.quant_ops
     from ..patcher import AutoRoundLinear
 
-    # 1. Per-step cross-attention context quant cache on MiniTrainDIT._forward
+    if not hasattr(dm, "_autoround_weight_epoch"):
+        dm._autoround_weight_epoch = 0
+
+    # 1. Per-step cross-attention context quant cache + positive (K_pos, V_pos) step cache
     if not getattr(dm._forward, "_autoround_fused_patched", False):
         orig_dm_forward = dm._forward
 
         def _fused_dm_forward(*args, **kwargs):
             dm._autoround_ctx_cache = {}
+            context = args[2] if len(args) > 2 else kwargs.get("context")
+            prev_kv_ctx = getattr(dm, "_autoround_active_kv_ctx", None)
+            prev_kv_bucket = getattr(dm, "_autoround_active_kv_bucket", None)
+            kv_bucket = None
+            if (
+                _AUTOROUND_FUSED_OPS
+                and not comfy.model_management.in_training
+                and torch.is_tensor(context)
+                and context.is_cuda
+            ):
+                kv_cache = getattr(dm, "_autoround_pos_kv_cache", None)
+                if kv_cache is None:
+                    kv_cache = []
+                    dm._autoround_pos_kv_cache = kv_cache
+                epoch = getattr(dm, "_autoround_weight_epoch", 0)
+                matched = None
+                for i, entry in enumerate(kv_cache):
+                    if entry["epoch"] != epoch:
+                        continue
+                    if context is entry["ctx_ref"] and _tensor_version(context) == entry["ctx_ver"]:
+                        matched = i
+                        break
+                    ref_copy = entry["ctx_copy"]
+                    if (
+                        context.shape == ref_copy.shape
+                        and context.dtype == ref_copy.dtype
+                        and context.device == ref_copy.device
+                        and torch.equal(context, ref_copy)
+                    ):
+                        entry["ctx_ref"] = context
+                        entry["ctx_ver"] = _tensor_version(context)
+                        matched = i
+                        break
+                if matched is not None:
+                    entry = kv_cache.pop(matched)
+                    kv_cache.append(entry)
+                else:
+                    entry = {
+                        "epoch": epoch,
+                        "ctx_ref": context,
+                        "ctx_ver": _tensor_version(context),
+                        "ctx_copy": context.detach().clone(),
+                        "blocks": {},
+                    }
+                    kv_cache.append(entry)
+                    if len(kv_cache) > 2:
+                        kv_cache.pop(0)
+                kv_bucket = entry["blocks"]
+
+            dm._autoround_active_kv_ctx = context
+            dm._autoround_active_kv_bucket = kv_bucket
             try:
                 return orig_dm_forward(*args, **kwargs)
             finally:
                 dm._autoround_ctx_cache = None
+                dm._autoround_active_kv_ctx = prev_kv_ctx
+                dm._autoround_active_kv_bucket = prev_kv_bucket
 
         _fused_dm_forward._autoround_fused_patched = True
         dm._forward = _fused_dm_forward
+
+    # 1b. preprocess_text_embeds step cache (Anima LLMAdapter)
+    if hasattr(dm, "preprocess_text_embeds") and not getattr(
+        dm.preprocess_text_embeds, "_autoround_fused_patched", False
+    ):
+        orig_prep = dm.preprocess_text_embeds
+
+        def _fused_preprocess_text_embeds(text_embeds, text_ids, t5xxl_weights=None):
+            if (
+                not _AUTOROUND_FUSED_OPS
+                or comfy.model_management.in_training
+                or text_ids is None
+                or not torch.is_tensor(text_embeds)
+                or not text_embeds.is_cuda
+            ):
+                return orig_prep(text_embeds, text_ids, t5xxl_weights=t5xxl_weights)
+
+            txt_cache = getattr(dm, "_autoround_txt_cache", None)
+            if txt_cache is None:
+                txt_cache = []
+                dm._autoround_txt_cache = txt_cache
+            epoch = getattr(dm, "_autoround_weight_epoch", 0)
+            matched = None
+            for i, entry in enumerate(txt_cache):
+                if entry["epoch"] != epoch:
+                    continue
+                if (
+                    text_embeds is entry["emb_ref"]
+                    and _tensor_version(text_embeds) == entry["emb_ver"]
+                    and text_ids is entry["ids_ref"]
+                    and _tensor_version(text_ids) == entry["ids_ver"]
+                    and (
+                        (t5xxl_weights is None and entry["w_ref"] is None)
+                        or (
+                            t5xxl_weights is entry["w_ref"]
+                            and _tensor_version(t5xxl_weights) == entry["w_ver"]
+                        )
+                    )
+                ):
+                    matched = i
+                    break
+                emb_c = entry["emb_copy"]
+                ids_c = entry["ids_copy"]
+                w_c = entry["w_copy"]
+                if (
+                    text_embeds.shape == emb_c.shape
+                    and text_embeds.dtype == emb_c.dtype
+                    and text_embeds.device == emb_c.device
+                    and text_ids.shape == ids_c.shape
+                    and text_ids.dtype == ids_c.dtype
+                    and text_ids.device == ids_c.device
+                    and (
+                        (t5xxl_weights is None and w_c is None)
+                        or (
+                            t5xxl_weights is not None
+                            and w_c is not None
+                            and t5xxl_weights.shape == w_c.shape
+                            and t5xxl_weights.dtype == w_c.dtype
+                            and t5xxl_weights.device == w_c.device
+                            and torch.equal(t5xxl_weights, w_c)
+                        )
+                    )
+                    and torch.equal(text_embeds, emb_c)
+                    and torch.equal(text_ids, ids_c)
+                ):
+                    entry["emb_ref"] = text_embeds
+                    entry["emb_ver"] = _tensor_version(text_embeds)
+                    entry["ids_ref"] = text_ids
+                    entry["ids_ver"] = _tensor_version(text_ids)
+                    entry["w_ref"] = t5xxl_weights
+                    entry["w_ver"] = _tensor_version(t5xxl_weights)
+                    matched = i
+                    break
+
+            if matched is not None:
+                entry = txt_cache.pop(matched)
+                txt_cache.append(entry)
+                return entry["out"]
+
+            out = orig_prep(text_embeds, text_ids, t5xxl_weights=t5xxl_weights)
+            txt_cache.append({
+                "epoch": epoch,
+                "emb_ref": text_embeds,
+                "emb_ver": _tensor_version(text_embeds),
+                "emb_copy": text_embeds.detach().clone(),
+                "ids_ref": text_ids,
+                "ids_ver": _tensor_version(text_ids),
+                "ids_copy": text_ids.detach().clone(),
+                "w_ref": t5xxl_weights,
+                "w_ver": _tensor_version(t5xxl_weights),
+                "w_copy": t5xxl_weights.detach().clone() if t5xxl_weights is not None else None,
+                "out": out,
+            })
+            if len(txt_cache) > 4:
+                txt_cache.pop(0)
+            return out
+
+        _fused_preprocess_text_embeds._autoround_fused_patched = True
+        dm.preprocess_text_embeds = _fused_preprocess_text_embeds
 
     def _get_cached_ctx_quant(context: torch.Tensor, mods, compute_dtype: torch.dtype):
         c_2d = context.reshape(-1, context.shape[-1])
@@ -915,7 +1804,7 @@ def _patch_anima_blocks(dm):
             cache[key] = val
         return val
 
-    for block in dm.blocks:
+    for b_idx, block in enumerate(dm.blocks):
         # 2. GPT2FeedForward: fuse nn.GELU() + INT8 quant -> layer2.forward_prequant
         mlp = block.mlp
         if not getattr(mlp.forward, "_autoround_fused_patched", False):
@@ -943,13 +1832,13 @@ def _patch_anima_blocks(dm):
 
             mlp.forward = _make_mlp_fused(mlp, orig_mlp_fwd)
 
-        # 3. Attention.compute_qkv: consume prequantized Q (and cached context for cross_attn)
+        # 3. Attention.compute_qkv: fused QKV + fused RMS+RoPE for self_attn; cached (K_pos, V_pos) for cross_attn
         for attn_mod in (block.self_attn, block.cross_attn):
             if getattr(attn_mod.compute_qkv, "_autoround_fused_patched", False):
                 continue
             orig_qkv = attn_mod.compute_qkv
 
-            def _make_qkv_fused(amod, orig_fn):
+            def _make_qkv_fused(amod, block_idx, orig_fn):
                 def _fused_compute_qkv(x, context=None, rope_emb=None, transformer_options={}):
                     prequant_q = getattr(amod, "_autoround_prequant_q", None)
                     patches = (transformer_options or {}).get("patches", {})
@@ -959,56 +1848,103 @@ def _patch_anima_blocks(dm):
                         or comfy.model_management.in_training
                         or not x.is_cuda
                         or patch_name in patches
-                        or prequant_q is None
+                        or (amod.is_selfattn and prequant_q is None)
                     ):
                         return orig_fn(x, context=context, rope_emb=rope_emb, transformer_options=transformer_options)
 
-                    x_i8, x_sc, x_bf, orig_shape, out_dtype = prequant_q
-                    q = amod.q_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype)
+                    if prequant_q is not None:
+                        x_i8, x_sc, x_bf, orig_shape, out_dtype = prequant_q
+                        if amod.is_selfattn and context is None:
+                            qkv_fused = _self_attn_fused_qkv_prequant(amod, x_i8, x_sc, x_bf, orig_shape, out_dtype)
+                            if qkv_fused is not None:
+                                q, k, v = qkv_fused[:, :, 0], qkv_fused[:, :, 1], qkv_fused[:, :, 2]
+                            else:
+                                q = rearrange(amod.q_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype), "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                                k = rearrange(amod.k_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype), "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                                v = rearrange(amod.v_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype), "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                            if rope_emb is not None:
+                                q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(amod.q_norm, q, offloadable=True)
+                                k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(amod.k_norm, k, offloadable=True)
+                                try:
+                                    if isinstance(amod.v_norm, torch.nn.Identity):
+                                        q_bhsd, k_bhsd, v_bhsd = rms_norm_rope_split_half(
+                                            q, k, rope_emb, q_scale, k_scale, eps=amod.q_norm.eps, output_bhsd=True, v=v
+                                        )
+                                        return q_bhsd.transpose(1, 2), k_bhsd.transpose(1, 2), v_bhsd.transpose(1, 2)
+                                    q_bhsd, k_bhsd = rms_norm_rope_split_half(
+                                        q, k, rope_emb, q_scale, k_scale, eps=amod.q_norm.eps, output_bhsd=True
+                                    )
+                                    return q_bhsd.transpose(1, 2), k_bhsd.transpose(1, 2), amod.v_norm(v)
+                                finally:
+                                    comfy.ops.uncast_bias_weight(amod.q_norm, q_scale, None, q_offload_stream)
+                                    comfy.ops.uncast_bias_weight(amod.k_norm, k_scale, None, k_offload_stream)
+                            return amod.q_norm(q), amod.k_norm(k), amod.v_norm(v)
 
-                    if amod.is_selfattn and context is None:
-                        k = amod.k_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype)
-                        v = amod.v_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype)
+                        q = amod.q_proj.forward_prequant(x_i8, x_sc, x_bf, orig_shape, out_dtype)
                     else:
-                        ctx = x if context is None else context
-                        M_c = ctx.numel() // ctx.shape[-1]
-                        if (
-                            isinstance(amod.k_proj, AutoRoundLinear)
-                            and isinstance(amod.v_proj, AutoRoundLinear)
-                            and amod.k_proj.can_use_prequant(M_c, True)
-                            and amod.v_proj.can_use_prequant(M_c, True)
-                        ):
-                            c_i8, c_sc, c_2d = _get_cached_ctx_quant(ctx, (amod.k_proj, amod.v_proj), out_dtype)
-                            k_bf = c_2d if amod.k_proj.needs_bf16_input() else None
-                            v_bf = c_2d if amod.v_proj.needs_bf16_input() else None
-                            k = amod.k_proj.forward_prequant(c_i8, c_sc, k_bf, ctx.shape[:-1], out_dtype)
-                            v = amod.v_proj.forward_prequant(c_i8, c_sc, v_bf, ctx.shape[:-1], out_dtype)
-                        else:
-                            k = amod.k_proj(ctx)
-                            v = amod.v_proj(ctx)
+                        out_dtype = x.dtype
+                        q = amod.q_proj(x)
 
-                    q, k, v = map(
-                        lambda t: rearrange(t, "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim),
-                        (q, k, v),
+                    q = rearrange(q, "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                    q = amod.q_norm(q)
+
+                    ctx = x if context is None else context
+                    kv_bucket = getattr(dm, "_autoround_active_kv_bucket", None)
+                    kv_ctx = getattr(dm, "_autoround_active_kv_ctx", None)
+                    use_kv_cache = (
+                        not amod.is_selfattn
+                        and kv_bucket is not None
+                        and context is not None
+                        and context is kv_ctx
                     )
-                    v = amod.v_norm(v)
-                    if amod.is_selfattn and rope_emb is not None:
-                        q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(amod.q_norm, q, offloadable=True)
-                        k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(amod.k_norm, k, offloadable=True)
-                        q, k = comfy.quant_ops.ck.rms_rope_split_half(
-                            q, k, rope_emb, q_scale, k_scale, amod.q_norm.eps
+                    if use_kv_cache:
+                        wsig = (
+                            id(amod.k_proj),
+                            id(amod.v_proj),
+                            id(amod.k_norm),
+                            _linear_weight_sig(amod.k_proj),
+                            _linear_weight_sig(amod.v_proj),
                         )
-                        comfy.ops.uncast_bias_weight(amod.q_norm, q_scale, None, q_offload_stream)
-                        comfy.ops.uncast_bias_weight(amod.k_norm, k_scale, None, k_offload_stream)
+                        cached_kv = kv_bucket.get(block_idx)
+                        if (
+                            cached_kv is not None
+                            and cached_kv[2] == wsig
+                            and cached_kv[0].device == q.device
+                            and cached_kv[0].dtype == q.dtype
+                        ):
+                            return q, cached_kv[0].transpose(1, 2), cached_kv[1].transpose(1, 2)
+
+                    M_c = ctx.numel() // ctx.shape[-1]
+                    if (
+                        isinstance(amod.k_proj, AutoRoundLinear)
+                        and isinstance(amod.v_proj, AutoRoundLinear)
+                        and amod.k_proj.can_use_prequant(M_c, True)
+                        and amod.v_proj.can_use_prequant(M_c, True)
+                    ):
+                        c_i8, c_sc, c_2d = _get_cached_ctx_quant(ctx, (amod.k_proj, amod.v_proj), out_dtype)
+                        k_bf = c_2d if amod.k_proj.needs_bf16_input() else None
+                        v_bf = c_2d if amod.v_proj.needs_bf16_input() else None
+                        k = amod.k_proj.forward_prequant(c_i8, c_sc, k_bf, ctx.shape[:-1], out_dtype)
+                        v = amod.v_proj.forward_prequant(c_i8, c_sc, v_bf, ctx.shape[:-1], out_dtype)
                     else:
-                        q = amod.q_norm(q)
-                        k = amod.k_norm(k)
+                        k = amod.k_proj(ctx)
+                        v = amod.v_proj(ctx)
+
+                    k = rearrange(k, "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                    v = rearrange(v, "b ... (h d) -> b ... h d", h=amod.n_heads, d=amod.head_dim)
+                    v = amod.v_norm(v)
+                    k = amod.k_norm(k)
+                    if use_kv_cache:
+                        k_bhsd = k.transpose(1, 2).contiguous()
+                        v_bhsd = v.transpose(1, 2).contiguous()
+                        kv_bucket[block_idx] = (k_bhsd, v_bhsd, wsig)
+                        return q, k_bhsd.transpose(1, 2), v_bhsd.transpose(1, 2)
                     return q, k, v
 
                 _fused_compute_qkv._autoround_fused_patched = True
                 return _fused_compute_qkv
 
-            attn_mod.compute_qkv = _make_qkv_fused(attn_mod, orig_qkv)
+            attn_mod.compute_qkv = _make_qkv_fused(attn_mod, b_idx, orig_qkv)
 
         # 4. Block.forward: fuse adaLN + residual + INT8 quant
         if getattr(block.forward, "_autoround_fused_patched", False):
@@ -1197,3 +2133,359 @@ def patch_fused_blocks(diffusion_model):
         _patch_moss_blocks(diffusion_model)
     elif is_anima_model(diffusion_model):
         _patch_anima_blocks(diffusion_model)
+
+
+def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
+    """Patch high-res VAE ResBlocks/Norms (SeedVR2, Wan/Qwen2D, LDM/SD/Flux) to use fused Triton Norm+SiLU."""
+    if not _AUTOROUND_FUSED_OPS or vae_module is None:
+        return 0
+
+    import comfy.model_management
+    import comfy.ops
+
+    def _is_enabled() -> bool:
+        if not _AUTOROUND_FUSED_OPS or comfy.model_management.in_training:
+            return False
+        if enabled_attr is None:
+            return True
+        return bool(getattr(vae_module, enabled_attr, True))
+
+    patched = 0
+
+    # 1. SeedVR2 VideoAutoencoderKLWrapper (GroupNorm + SiLU fallback when fused_norm_conv is skipped)
+    try:
+        from comfy.ldm.seedvr.vae import ResnetBlock3D, Encoder3D as SeedVR2Encoder3D, Decoder3D as SeedVR2Decoder3D
+    except ImportError:
+        ResnetBlock3D = SeedVR2Encoder3D = SeedVR2Decoder3D = None
+
+    if ResnetBlock3D is not None:
+        def _seedvr2_gn_silu(norm_layer, x):
+            w, b, stream = comfy.ops.cast_bias_weight(norm_layer, x, offloadable=True)
+            try:
+                return group_norm_silu(x, w, b, norm_layer.num_groups, eps=norm_layer.eps, act_silu=True, per_frame=True)
+            finally:
+                comfy.ops.uncast_bias_weight(norm_layer, w, b, stream)
+
+        for mod in vae_module.modules():
+            if isinstance(mod, ResnetBlock3D) and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                orig_fwd = mod.forward
+
+                def _make_seedvr2_res(blk, orig_fn):
+                    def _fused_res(input_tensor, memory_state, memory_cache):
+                        if not _is_enabled() or not input_tensor.is_cuda:
+                            return orig_fn(input_tensor, memory_state, memory_cache)
+                        hidden_states = blk.conv1.fused_norm_conv([input_tensor], blk.norm1, memory_state, memory_cache)
+                        if hidden_states is None:
+                            hidden_states = _seedvr2_gn_silu(blk.norm1, input_tensor)
+                            hidden_states = blk.conv1(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+
+                        residual = input_tensor if blk.conv_shortcut is None else None
+                        source = [hidden_states]
+                        del hidden_states
+                        hidden_states = blk.conv2.fused_norm_conv(source, blk.norm2, memory_state, memory_cache, residual=residual)
+                        if hidden_states is None:
+                            hidden_states = _seedvr2_gn_silu(blk.norm2, source.pop())
+                            hidden_states = blk.conv2(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                        elif residual is not None:
+                            return hidden_states
+                        if blk.conv_shortcut is not None:
+                            input_tensor = blk.conv_shortcut(input_tensor, memory_state=memory_state, memory_cache=memory_cache)
+                        return hidden_states.add_(input_tensor)
+
+                    _fused_res._autoround_vae_norm_patched = True
+                    return _fused_res
+
+                mod.forward = _make_seedvr2_res(mod, orig_fwd)
+                patched += 1
+
+            elif SeedVR2Decoder3D is not None and isinstance(mod, SeedVR2Decoder3D) and not getattr(mod._tail, "_autoround_vae_norm_patched", False):
+                orig_tail = mod._tail
+
+                def _make_seedvr2_tail(dec, orig_fn):
+                    def _fused_tail(source, memory_state, memory_cache):
+                        if not _is_enabled() or not source[0].is_cuda:
+                            return orig_fn(source, memory_state, memory_cache)
+                        for up_block in dec.up_blocks[dec.temporal_up_num:]:
+                            source = [up_block.run(source, memory_state, memory_cache)]
+                        out = dec.conv_out.fused_norm_conv(source, dec.conv_norm_out, memory_state, memory_cache)
+                        if out is None:
+                            sample = _seedvr2_gn_silu(dec.conv_norm_out, source.pop())
+                            out = dec.conv_out(sample, memory_state=memory_state, memory_cache=memory_cache)
+                        return out
+
+                    _fused_tail._autoround_vae_norm_patched = True
+                    return _fused_tail
+
+                mod._tail = _make_seedvr2_tail(mod, orig_tail)
+                patched += 1
+
+            elif SeedVR2Encoder3D is not None and isinstance(mod, SeedVR2Encoder3D) and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                from comfy.ldm.seedvr.vae import _frame_chunked
+                orig_enc_fwd = mod.forward
+
+                def _make_seedvr2_enc(enc, orig_fn):
+                    def _fused_enc_fwd(sample, memory_state, memory_cache, head_frames):
+                        if not _is_enabled() or not sample.is_cuda:
+                            return orig_fn(sample, memory_state, memory_cache, head_frames)
+                        frame_pixels = sample.size(-2) * sample.size(-1)
+                        source = [sample]
+                        del sample
+                        box = [_frame_chunked(enc, enc._head, source, head_frames, memory_state, memory_cache, frame_pixels)]
+                        for down_block in enc.down_blocks[enc.head_blocks:]:
+                            box = [down_block.run(box, memory_state, memory_cache)]
+                        sample = enc.mid_block(box.pop(), memory_state, memory_cache)
+                        sample = _seedvr2_gn_silu(enc.conv_norm_out, sample)
+                        return enc.conv_out(sample, memory_state=memory_state, memory_cache=memory_cache)
+
+                    _fused_enc_fwd._autoround_vae_norm_patched = True
+                    return _fused_enc_fwd
+
+                mod.forward = _make_seedvr2_enc(mod, orig_enc_fwd)
+                patched += 1
+
+    # 2. Wan / Qwen2D-Anime VAEs (RMS_norm + SiLU)
+    try:
+        from comfy.ldm.wan.vae import RMS_norm as WanRMSNorm, ResidualBlock as WanResBlock, CausalConv3d as WanCausalConv3d
+    except ImportError:
+        WanRMSNorm = WanResBlock = WanCausalConv3d = None
+    try:
+        from comfy.ldm.wan.vae2_2 import ResidualBlock as Wan22ResBlock, strip_apply as wan22_strip_apply
+    except ImportError:
+        Wan22ResBlock = wan22_strip_apply = None
+
+    if WanRMSNorm is not None:
+        def _run_wan_residual_seq(res_seq, x, feat_cache=None, feat_idx=None):
+            layers = list(res_seq)
+            i = 0
+            n = len(layers)
+            while i < n:
+                layer = layers[i]
+                if (
+                    isinstance(layer, WanRMSNorm)
+                    and layer.channel_first
+                    and i + 1 < n
+                    and isinstance(layers[i + 1], torch.nn.SiLU)
+                ):
+                    x = rms_norm_channel_silu(x, layer.gamma, layer.bias, eps=1e-12, act_silu=True)
+                    i += 2
+                    continue
+                if isinstance(layer, WanCausalConv3d) and feat_cache is not None:
+                    idx = feat_idx[0]
+                    cache_x = x[:, :, -2:, :, :]
+                    if cache_x.shape[2] < 2 and feat_cache[idx] is not None and Wan22ResBlock is not None:
+                        cache_x = torch.cat(
+                            [feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device), cache_x.clone()],
+                            dim=2,
+                        )
+                    x = layer(x, cache_list=feat_cache, cache_idx=idx)
+                    feat_cache[idx] = cache_x
+                    feat_idx[0] += 1
+                else:
+                    x = layer(x)
+                i += 1
+            return x
+
+        for mod in vae_module.modules():
+            if WanResBlock is not None and isinstance(mod, WanResBlock) and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                orig_fwd = mod.forward
+
+                def _make_wan_res(blk, orig_fn):
+                    def _fused_wan_res(x, feat_cache=None, feat_idx=[0], final=False):
+                        if not _is_enabled() or not x.is_cuda:
+                            return orig_fn(x, feat_cache=feat_cache, feat_idx=feat_idx, final=final)
+                        old_x = x
+                        x = _run_wan_residual_seq(blk.residual, x, feat_cache=feat_cache, feat_idx=feat_idx)
+                        return x + blk.shortcut(old_x)
+
+                    _fused_wan_res._autoround_vae_norm_patched = True
+                    return _fused_wan_res
+
+                mod.forward = _make_wan_res(mod, orig_fwd)
+                patched += 1
+
+            elif Wan22ResBlock is not None and isinstance(mod, Wan22ResBlock) and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                orig_fwd = mod.forward
+
+                def _make_wan22_res(blk, orig_fn):
+                    def _fused_wan22_res(x, feat_cache=None, feat_idx=[0]):
+                        if not _is_enabled() or not x.is_cuda:
+                            return orig_fn(x, feat_cache=feat_cache, feat_idx=feat_idx)
+                        if feat_cache is None:
+                            return wan22_strip_apply(
+                                lambda s: _run_wan_residual_seq(blk.residual, s).add_(blk.shortcut(s)),
+                                x,
+                                halo=2,
+                            )
+                        old_x = x
+                        x = _run_wan_residual_seq(blk.residual, x, feat_cache=feat_cache, feat_idx=feat_idx)
+                        return x + blk.shortcut(old_x)
+
+                    _fused_wan22_res._autoround_vae_norm_patched = True
+                    return _fused_wan22_res
+
+                mod.forward = _make_wan22_res(mod, orig_fwd)
+                patched += 1
+
+            elif isinstance(mod, WanRMSNorm) and mod.channel_first and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                orig_fwd = mod.forward
+
+                def _make_wan_rms(norm_mod, orig_fn):
+                    def _fused_wan_rms(x):
+                        if not _is_enabled() or not x.is_cuda or x.ndim not in (4, 5):
+                            return orig_fn(x)
+                        return rms_norm_channel_silu(x, norm_mod.gamma, norm_mod.bias, eps=1e-12, act_silu=False)
+
+                    _fused_wan_rms._autoround_vae_norm_patched = True
+                    return _fused_wan_rms
+
+                mod.forward = _make_wan_rms(mod, orig_fwd)
+                patched += 1
+
+    # 3. Qwen2DVAE (duck-typed QwenImageResidualBlock2D, QwenImageEncoder2D, QwenImageDecoder2D, QwenImageRMSNorm2D)
+    def _is_channel_rms_norm(m) -> bool:
+        return (
+            isinstance(m, torch.nn.Module)
+            and getattr(m, "channel_first", False) is True
+            and hasattr(m, "gamma")
+            and hasattr(m, "scale")
+            and hasattr(m, "bias")
+        )
+
+    for mod in vae_module.modules():
+        if getattr(mod.forward, "_autoround_vae_norm_patched", False):
+            continue
+        if (
+            hasattr(mod, "norm1")
+            and hasattr(mod, "norm2")
+            and hasattr(mod, "conv1")
+            and hasattr(mod, "conv2")
+            and hasattr(mod, "conv_shortcut")
+            and hasattr(mod, "dropout")
+            and _is_channel_rms_norm(mod.norm1)
+            and _is_channel_rms_norm(mod.norm2)
+        ):
+            orig_fwd = mod.forward
+
+            def _make_qwen2d_res(blk, orig_fn):
+                def _fused_qwen2d_res(x):
+                    if not _is_enabled() or not x.is_cuda or x.ndim not in (4, 5):
+                        return orig_fn(x)
+                    h = blk.conv_shortcut(x)
+                    x = rms_norm_channel_silu(x, blk.norm1.gamma, blk.norm1.bias, eps=1e-12, act_silu=True)
+                    x = blk.conv1(x)
+                    x = rms_norm_channel_silu(x, blk.norm2.gamma, blk.norm2.bias, eps=1e-12, act_silu=True)
+                    x = blk.dropout(x)
+                    x = blk.conv2(x)
+                    return x + h
+
+                _fused_qwen2d_res._autoround_vae_norm_patched = True
+                return _fused_qwen2d_res
+
+            mod.forward = _make_qwen2d_res(mod, orig_fwd)
+            patched += 1
+
+        elif (
+            hasattr(mod, "conv_in")
+            and hasattr(mod, "mid_block")
+            and hasattr(mod, "norm_out")
+            and hasattr(mod, "conv_out")
+            and _is_channel_rms_norm(mod.norm_out)
+            and (hasattr(mod, "up_blocks") or hasattr(mod, "down_blocks"))
+        ):
+            orig_fwd = mod.forward
+
+            def _make_qwen2d_encdec(m_mod, orig_fn):
+                def _fused_qwen2d_encdec(x):
+                    if not _is_enabled() or not x.is_cuda or x.ndim not in (4, 5):
+                        return orig_fn(x)
+                    x = m_mod.conv_in(x)
+                    if hasattr(m_mod, "down_blocks"):
+                        for layer in m_mod.down_blocks:
+                            x = layer(x)
+                        x = m_mod.mid_block(x)
+                    else:
+                        x = m_mod.mid_block(x)
+                        for up_block in m_mod.up_blocks:
+                            x = up_block(x)
+                    x = rms_norm_channel_silu(x, m_mod.norm_out.gamma, m_mod.norm_out.bias, eps=1e-12, act_silu=True)
+                    return m_mod.conv_out(x)
+
+                _fused_qwen2d_encdec._autoround_vae_norm_patched = True
+                return _fused_qwen2d_encdec
+
+            mod.forward = _make_qwen2d_encdec(mod, orig_fwd)
+            patched += 1
+
+        elif _is_channel_rms_norm(mod):
+            orig_fwd = mod.forward
+
+            def _make_qwen2d_rms(norm_mod, orig_fn):
+                def _fused_qwen2d_rms(x):
+                    if not _is_enabled() or not x.is_cuda or x.ndim not in (4, 5):
+                        return orig_fn(x)
+                    return rms_norm_channel_silu(x, norm_mod.gamma, norm_mod.bias, eps=1e-12, act_silu=False)
+
+                _fused_qwen2d_rms._autoround_vae_norm_patched = True
+                return _fused_qwen2d_rms
+
+            mod.forward = _make_qwen2d_rms(mod, orig_fwd)
+            patched += 1
+
+    # 4. Standard LDM / SD / SDXL / Flux / MOSS ResnetBlock (GroupNorm + SiLU)
+    try:
+        from comfy.ldm.modules.diffusionmodules.model import (
+            ResnetBlock as LDMResnetBlock,
+            conv_carry_causal_3d,
+            fused_norm_served,
+        )
+    except ImportError:
+        LDMResnetBlock = None
+
+    if LDMResnetBlock is not None:
+        for mod in vae_module.modules():
+            if isinstance(mod, LDMResnetBlock) and not getattr(mod.forward, "_autoround_vae_norm_patched", False):
+                orig_fwd = mod.forward
+
+                def _make_ldm_res(blk, orig_fn):
+                    def _fused_ldm_res(x, temb=None, conv_carry_in=None, conv_carry_out=None, hidden=None):
+                        if (
+                            not _is_enabled()
+                            or not x.is_cuda
+                            or (blk.fused_norm and fused_norm_served(x.device, x.dtype))
+                            or not isinstance(blk.norm1, torch.nn.GroupNorm)
+                            or not isinstance(blk.norm2, torch.nn.GroupNorm)
+                        ):
+                            return orig_fn(x, temb=temb, conv_carry_in=conv_carry_in, conv_carry_out=conv_carry_out, hidden=hidden)
+
+                        w1, b1, s1 = comfy.ops.cast_bias_weight(blk.norm1, x, offloadable=True)
+                        try:
+                            h = group_norm_silu(x, w1, b1, blk.norm1.num_groups, eps=blk.norm1.eps, act_silu=True)
+                        finally:
+                            comfy.ops.uncast_bias_weight(blk.norm1, w1, b1, s1)
+                        h = conv_carry_causal_3d([h], blk.conv1, conv_carry_in=conv_carry_in, conv_carry_out=conv_carry_out)
+
+                        if temb is not None:
+                            h = h + blk.temb_proj(blk.swish(temb))[:, :, None, None]
+
+                        w2, b2, s2 = comfy.ops.cast_bias_weight(blk.norm2, h, offloadable=True)
+                        try:
+                            h = group_norm_silu(h, w2, b2, blk.norm2.num_groups, eps=blk.norm2.eps, act_silu=True)
+                        finally:
+                            comfy.ops.uncast_bias_weight(blk.norm2, w2, b2, s2)
+                        h = [blk.dropout(h)]
+                        h = conv_carry_causal_3d(h, blk.conv2, conv_carry_in=conv_carry_in, conv_carry_out=conv_carry_out)
+
+                        if blk.in_channels != blk.out_channels:
+                            if blk.use_conv_shortcut:
+                                x = conv_carry_causal_3d([x], blk.conv_shortcut, conv_carry_in=conv_carry_in, conv_carry_out=conv_carry_out)
+                            else:
+                                x = blk.nin_shortcut(x)
+                        return x + h
+
+                    _fused_ldm_res._autoround_vae_norm_patched = True
+                    return _fused_ldm_res
+
+                mod.forward = _make_ldm_res(mod, orig_fwd)
+                patched += 1
+
+    return patched

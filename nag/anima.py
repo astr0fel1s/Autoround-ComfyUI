@@ -122,8 +122,8 @@ def apply_anima_nag(
                     bn = neg_ctx.shape[0]
                     k_neg = mod.k_norm(
                         mod.k_proj(neg_ctx).view(bn, -1, mod.n_heads, mod.head_dim)
-                    ).transpose(1, 2)
-                    v_neg = mod.v_proj(neg_ctx).view(bn, -1, mod.n_heads, mod.head_dim).transpose(1, 2)
+                    ).transpose(1, 2).contiguous()
+                    v_neg = mod.v_proj(neg_ctx).view(bn, -1, mod.n_heads, mod.head_dim).transpose(1, 2).contiguous()
                     cached = (k_neg, v_neg)
                     state["kv_cache"][block_idx] = cached
 

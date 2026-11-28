@@ -237,7 +237,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
 
 
 class SeedVR2DVAE:
-    DESCRIPTION = "Patches SeedVR2 VideoAutoencoderKLWrapper 3D convolutions and resamplers to use faster Conv2d paths without mutating sibling VAE branches."
+    DESCRIPTION = "Patches SeedVR2 3D layers to Conv2d and applies fused Triton Norm+SiLU across SeedVR2, Wan/Qwen2D, and SD/Flux VAEs without mutating sibling branches."
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -248,7 +248,7 @@ class SeedVR2DVAE:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Replace SeedVR2 3D convolutions/resamplers with faster 2D Conv2d equivalents on a cloned VAE branch.",
+                        "tooltip": "Enable SeedVR2 2D Conv2d fast path and fused Triton GroupNorm/RMSNorm + SiLU across supported VAEs.",
                     },
                 ),
             }
@@ -259,35 +259,60 @@ class SeedVR2DVAE:
     CATEGORY = "AutoRound"
 
     def patch_vae(self, vae, enabled: bool = True):
-        try:
-            from comfy.ldm.seedvr.vae import VideoAutoencoderKLWrapper
-        except ImportError:
-            print("[SeedVR2DVAE] comfy.ldm.seedvr.vae not found; bypassing.")
-            return (vae,)
+        from .backends.fused_ops import patch_vae_fused_norms
 
         fsm = getattr(vae, "first_stage_model", None)
-        if not isinstance(fsm, VideoAutoencoderKLWrapper):
-            print(f"[SeedVR2DVAE] Not a SeedVR2 VAE ({type(fsm).__name__}); bypassing.")
+        if fsm is None:
             return (vae,)
 
-        if not hasattr(fsm, "_seedvr2d_enabled"):
-            fsm._seedvr2d_enabled = False
-        count = _patch_seedvr2_vae_module(fsm)
-        if count:
-            print(f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path (T=1 single + T>1 batched)")
+        is_seedvr2 = False
+        try:
+            from comfy.ldm.seedvr.vae import VideoAutoencoderKLWrapper
+            is_seedvr2 = isinstance(fsm, VideoAutoencoderKLWrapper)
+        except ImportError:
+            pass
 
-        cloned = vae.clone() if hasattr(vae, "clone") else copy.copy(vae)
+        if is_seedvr2:
+            if not hasattr(fsm, "_seedvr2d_enabled"):
+                fsm._seedvr2d_enabled = False
+            count = _patch_seedvr2_vae_module(fsm)
+            norm_count = patch_vae_fused_norms(fsm, enabled_attr="_seedvr2d_enabled")
+            if count or norm_count:
+                print(
+                    f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path, "
+                    f"{norm_count} fused Norm+SiLU blocks"
+                )
+            attr_name = "_seedvr2d_enabled"
+        else:
+            attr_name = "_autoround_vae_fused_enabled"
+            if not hasattr(fsm, attr_name):
+                setattr(fsm, attr_name, False)
+            norm_count = patch_vae_fused_norms(fsm, enabled_attr=attr_name)
+            if norm_count > 0:
+                fsm._autoround_vae_norm_hooked = True
+                print(f"[SeedVR2DVAE] Hooked {norm_count} fused Norm+SiLU layers on {type(fsm).__name__}")
+            elif not getattr(fsm, "_autoround_vae_norm_hooked", False):
+                print(f"[SeedVR2DVAE] No supported VAE norm blocks found ({type(fsm).__name__}); bypassing.")
+                return (vae,)
+
+        if hasattr(vae, "clone"):
+            try:
+                cloned = vae.clone()
+            except TypeError:
+                cloned = copy.copy(vae)
+        else:
+            cloned = copy.copy(vae)
         flag = bool(enabled)
         for method_name in ("decode", "decode_tiled", "encode", "encode_tiled"):
             orig_method = getattr(cloned, method_name, None)
             if orig_method is not None:
-                def _scoped_call(*args, _orig=orig_method, _fsm=fsm, _flag=flag, **kwargs):
-                    prev = getattr(_fsm, "_seedvr2d_enabled", False)
-                    _fsm._seedvr2d_enabled = _flag
+                def _scoped_call(*args, _orig=orig_method, _fsm=fsm, _flag=flag, _attr=attr_name, **kwargs):
+                    prev = getattr(_fsm, _attr, False)
+                    setattr(_fsm, _attr, _flag)
                     try:
                         return _orig(*args, **kwargs)
                     finally:
-                        _fsm._seedvr2d_enabled = prev
+                        setattr(_fsm, _attr, prev)
 
                 setattr(cloned, method_name, _scoped_call)
         return (cloned,)

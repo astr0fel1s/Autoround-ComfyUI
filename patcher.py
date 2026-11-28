@@ -360,7 +360,14 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         if unpatch_weights:
             self._clear_autoround_patches()
+        from .backends.fused_ops import clear_fused_caches
+        clear_fused_caches(getattr(self.model, "diffusion_model", None))
         return super().unpatch_model(device_to=device_to, unpatch_weights=unpatch_weights)
+
+    def cleanup(self):
+        from .backends.fused_ops import clear_fused_caches
+        clear_fused_caches(getattr(self.model, "diffusion_model", None))
+        return super().cleanup()
 
     def _get_ar_module(self, key):
         if not key.endswith(".weight"):
@@ -387,6 +394,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         return self._get_ar_module(key) is not None or self._get_qkv_modules(key) is not None
 
     def _clear_autoround_patches(self):
+        from .backends.fused_ops import bump_fused_weight_epoch
         for mod in self.model.modules():
             if isinstance(mod, AutoRoundLinear):
                 mod.restore_quant_state()
@@ -396,6 +404,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                 mod.dense_patches.clear()
                 mod._merged_lora = None
                 mod._dora_scale = None
+        bump_fused_weight_epoch(getattr(self.model, "diffusion_model", None))
 
     def _try_extract_lora(self, patch_data, in_features=None, out_features=None, offset=None):
         adapter_name = getattr(patch_data, "name", None)
@@ -641,3 +650,5 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         for mod in self.model.modules():
             if isinstance(mod, AutoRoundLinear):
                 mod.merge_patches(device)
+        from .backends.fused_ops import bump_fused_weight_epoch
+        bump_fused_weight_epoch(getattr(self.model, "diffusion_model", None))
