@@ -26,9 +26,14 @@ def _conv3d_via_conv2d(x, weight, bias=None, stride=(1, 1, 1), padding=(0, 0, 0)
 
     out = None
     for idx in range(kt):
-        xs = x[:, :, idx * dt : idx * dt + t_out * st : st]  # (B, C_in, T_out, H, W)
-        x_2d = xs.permute(0, 2, 1, 3, 4).reshape(b * t_out, c_in, h, w)
-        w_2d = weight[:, :, idx].contiguous()
+        if t_out == 1:
+            x_2d = x[:, :, idx * dt]
+        else:
+            xs = x[:, :, idx * dt : idx * dt + t_out * st : st]  # (B, C_in, T_out, H, W)
+            x_2d = xs.permute(0, 2, 1, 3, 4).reshape(b * t_out, c_in, h, w)
+        w_2d = weight[:, :, idx]
+        if not w_2d.is_contiguous():
+            w_2d = w_2d.contiguous()
         y_2d = F.conv2d(
             x_2d,
             w_2d,
@@ -43,8 +48,22 @@ def _conv3d_via_conv2d(x, weight, bias=None, stride=(1, 1, 1), padding=(0, 0, 0)
         else:
             out.add_(y_2d)
 
+    if t_out == 1:
+        return out.unsqueeze(2)
     _, _, h_out, w_out = out.shape
     return out.reshape(b, t_out, c_out, h_out, w_out).permute(0, 2, 1, 3, 4)
+
+
+def _can_use_2d_conv(conv, x) -> bool:
+    return (
+        torch.is_tensor(x)
+        and x.ndim == 5
+        and x.size(2) == 1
+        and conv.padding_mode == "zeros"
+        and isinstance(conv.padding, tuple)
+        and conv.dilation[0] == 1
+        and conv.kernel_size[0] == (conv.temporal_padding * 2 + 1)
+    )
 
 
 def _patch_seedvr2_vae_module(fsm) -> int:
@@ -91,7 +110,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
             orig_ck_applies = mod._ck_applies
 
             def _no_ck_when_enabled(self, x, _orig=orig_ck_applies):
-                if getattr(fsm, "_seedvr2d_enabled", True):
+                if getattr(fsm, "_seedvr2d_enabled", True) and _can_use_2d_conv(self, x):
                     return False
                 return _orig(x)
 
@@ -108,13 +127,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                 if (
                     getattr(fsm, "_seedvr2d_enabled", True)
                     and memory_state == MemoryState.DISABLED
-                    and torch.is_tensor(input)
-                    and input.ndim == 5
-                    and input.size(2) == 1
-                    and self.padding_mode == "zeros"
-                    and isinstance(self.padding, tuple)
-                    and self.dilation[0] == 1
-                    and self.kernel_size[0] == (self.temporal_padding * 2 + 1)
+                    and _can_use_2d_conv(self, input)
                 ):
                     if memory_cache is not None:
                         memory_cache.pop(self, None)
@@ -156,8 +169,7 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                         getattr(fsm, "_seedvr2d_enabled", True)
                         and memory_state == MemoryState.DISABLED
                         and source
-                        and source[0].ndim == 5
-                        and source[0].size(2) == 1
+                        and _can_use_2d_conv(self, source[0])
                     ):
                         return None
                     return _orig(source, norm, memory_state, memory_cache, residual=residual)
@@ -220,13 +232,62 @@ def _patch_seedvr2_vae_module(fsm) -> int:
                 if (
                     getattr(fsm, "_seedvr2d_enabled", True)
                     and memory_state == MemoryState.DISABLED
-                    and tuple(self.upscale_conv.kernel_size) == (1, 1, 1)
                     and source
-                    and source[0].ndim == 5
-                    and source[0].size(2) == 1
+                    and _can_use_2d_conv(self.conv, source[0])
+                    and tuple(self.conv.kernel_size[1:]) == (3, 3)
+                    and tuple(self.conv.stride[1:]) == (2, 2)
+                    and tuple(self.conv.padding[1:]) == (0, 0)
+                    and tuple(self.conv.dilation[1:]) == (1, 1)
                 ):
-                    hidden_states = F.pad(source.pop(), (0, 1, 0, 1), mode="constant", value=0)
-                    return self.conv(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                    if memory_cache is not None:
+                        memory_cache.pop(self.conv, None)
+                    x = source.pop()
+                    b, _, _, h, w = x.shape
+                    x_2d = x.squeeze(2)
+                    del x
+
+                    weight, bias, offload_stream = comfy.ops.cast_bias_weight(self.conv, x_2d, offloadable=True)
+                    try:
+                        w_2d = weight.sum(dim=2) if weight.size(2) > 1 else weight.squeeze(2)
+                        if x_2d.is_contiguous(memory_format=torch.channels_last):
+                            w_2d = w_2d.contiguous(memory_format=torch.channels_last)
+                        grp = self.conv.groups
+
+                        if h >= 64 and w >= 64:
+                            h_out, w_out = h // 2, w // 2
+                            interior = F.conv2d(x_2d, w_2d, bias, stride=(2, 2), padding=(0, 0), groups=grp)
+                            h_int, w_int = interior.shape[2], interior.shape[3]
+                            if h_int == h_out and w_int == w_out:
+                                out = interior
+                            else:
+                                mem_fmt = (
+                                    torch.channels_last
+                                    if interior.is_contiguous(memory_format=torch.channels_last)
+                                    else torch.contiguous_format
+                                )
+                                out = torch.empty(
+                                    (b, w_2d.size(0), h_out, w_out),
+                                    device=interior.device,
+                                    dtype=interior.dtype,
+                                    memory_format=mem_fmt,
+                                )
+                                out[:, :, :h_int, :w_int] = interior
+                                del interior
+                                if h_int < h_out:
+                                    bot = F.pad(x_2d[:, :, 2 * h_int :, :], (0, 1, 0, 1), mode="constant", value=0)
+                                    out[:, :, h_int:, :] = F.conv2d(bot, w_2d, bias, stride=(2, 2), padding=(0, 0), groups=grp)
+                                if w_int < w_out and h_int > 0:
+                                    right = F.pad(x_2d[:, :, : 2 * h_int + 1, 2 * w_int :], (0, 1, 0, 0), mode="constant", value=0)
+                                    out[:, :, :h_int, w_int:] = F.conv2d(right, w_2d, bias, stride=(2, 2), padding=(0, 0), groups=grp)
+                            del x_2d
+                            return out.unsqueeze(2)
+
+                        x_pad = F.pad(x_2d, (0, 1, 0, 1), mode="constant", value=0)
+                        del x_2d
+                        out = F.conv2d(x_pad, w_2d, bias, stride=(2, 2), padding=(0, 0), groups=grp)
+                        return out.unsqueeze(2)
+                    finally:
+                        comfy.ops.uncast_bias_weight(self.conv, weight, bias, offload_stream)
                 return _orig(source, memory_state, memory_cache)
 
             mod.run = types.MethodType(_downsample_2d_run, mod)

@@ -1084,6 +1084,7 @@ def group_norm_silu(
     eps: float = 1e-6,
     act_silu: bool = True,
     per_frame: bool = False,
+    inplace: bool = False,
 ) -> torch.Tensor:
     if not x.is_cuda:
         import torch.nn.functional as F
@@ -1094,7 +1095,9 @@ def group_norm_silu(
             y = y.reshape(b, t, c, h, w).transpose(1, 2)
         else:
             y = F.group_norm(x, num_groups, weight, bias, eps)
-        return F.silu(y) if act_silu else y
+        if act_silu:
+            return F.silu(y, inplace=inplace)
+        return y
 
     dev = x.device
     if x.ndim == 5 and per_frame:
@@ -1104,7 +1107,7 @@ def group_norm_silu(
         T_eff = T
         N = B * T
         S = H * W
-        out = torch.empty(x.shape, device=dev, dtype=x.dtype)
+        out = x if inplace else torch.empty(x.shape, device=dev, dtype=x.dtype)
         stride_xb, stride_xc, stride_xt = x.stride(0), x.stride(1), x.stride(2)
         stride_ob, stride_oc, stride_ot = out.stride(0), out.stride(1), out.stride(2)
     else:
@@ -1114,7 +1117,7 @@ def group_norm_silu(
         S = x.numel() // (B * C)
         if not x.is_contiguous():
             x = x.contiguous()
-        out = torch.empty_like(x)
+        out = x if inplace else torch.empty_like(x)
         stride_xb, stride_xc, stride_xt = C * S, S, 0
         stride_ob, stride_oc, stride_ot = C * S, S, 0
 
@@ -2159,10 +2162,12 @@ def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
         ResnetBlock3D = SeedVR2Encoder3D = SeedVR2Decoder3D = None
 
     if ResnetBlock3D is not None:
-        def _seedvr2_gn_silu(norm_layer, x):
+        def _seedvr2_gn_silu(norm_layer, x, inplace: bool = False):
             w, b, stream = comfy.ops.cast_bias_weight(norm_layer, x, offloadable=True)
             try:
-                return group_norm_silu(x, w, b, norm_layer.num_groups, eps=norm_layer.eps, act_silu=True, per_frame=True)
+                return group_norm_silu(
+                    x, w, b, norm_layer.num_groups, eps=norm_layer.eps, act_silu=True, per_frame=True, inplace=inplace
+                )
             finally:
                 comfy.ops.uncast_bias_weight(norm_layer, w, b, stream)
 
@@ -2176,16 +2181,18 @@ def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
                             return orig_fn(input_tensor, memory_state, memory_cache)
                         hidden_states = blk.conv1.fused_norm_conv([input_tensor], blk.norm1, memory_state, memory_cache)
                         if hidden_states is None:
-                            hidden_states = _seedvr2_gn_silu(blk.norm1, input_tensor)
-                            hidden_states = blk.conv1(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                            norm1_out = _seedvr2_gn_silu(blk.norm1, input_tensor, inplace=False)
+                            hidden_states = blk.conv1(norm1_out, memory_state=memory_state, memory_cache=memory_cache)
+                            del norm1_out
 
                         residual = input_tensor if blk.conv_shortcut is None else None
                         source = [hidden_states]
                         del hidden_states
                         hidden_states = blk.conv2.fused_norm_conv(source, blk.norm2, memory_state, memory_cache, residual=residual)
                         if hidden_states is None:
-                            hidden_states = _seedvr2_gn_silu(blk.norm2, source.pop())
-                            hidden_states = blk.conv2(hidden_states, memory_state=memory_state, memory_cache=memory_cache)
+                            norm2_out = _seedvr2_gn_silu(blk.norm2, source.pop(), inplace=True)
+                            hidden_states = blk.conv2(norm2_out, memory_state=memory_state, memory_cache=memory_cache)
+                            del norm2_out
                         elif residual is not None:
                             return hidden_states
                         if blk.conv_shortcut is not None:
@@ -2209,7 +2216,7 @@ def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
                             source = [up_block.run(source, memory_state, memory_cache)]
                         out = dec.conv_out.fused_norm_conv(source, dec.conv_norm_out, memory_state, memory_cache)
                         if out is None:
-                            sample = _seedvr2_gn_silu(dec.conv_norm_out, source.pop())
+                            sample = _seedvr2_gn_silu(dec.conv_norm_out, source.pop(), inplace=True)
                             out = dec.conv_out(sample, memory_state=memory_state, memory_cache=memory_cache)
                         return out
 
@@ -2234,7 +2241,7 @@ def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
                         for down_block in enc.down_blocks[enc.head_blocks:]:
                             box = [down_block.run(box, memory_state, memory_cache)]
                         sample = enc.mid_block(box.pop(), memory_state, memory_cache)
-                        sample = _seedvr2_gn_silu(enc.conv_norm_out, sample)
+                        sample = _seedvr2_gn_silu(enc.conv_norm_out, sample, inplace=True)
                         return enc.conv_out(sample, memory_state=memory_state, memory_cache=memory_cache)
 
                     _fused_enc_fwd._autoround_vae_norm_patched = True

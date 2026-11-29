@@ -1246,6 +1246,49 @@ class TestSeedVR2D(unittest.TestCase):
         got = seedvr_mod._conv3d_via_conv2d(x, w, b, stride=(1, 2, 1), padding=(1, 1, 1), dilation=(1, 1, 1))
         self.assertTrue(torch.allclose(ref, got, atol=1e-5, rtol=1e-5))
 
+        # t_out == 1 and kt == 1 fast paths
+        x1 = torch.randn((2, 4, 1, 8, 8), dtype=torch.float32)
+        w1 = torch.randn((6, 4, 1, 3, 3), dtype=torch.float32)
+        ref1 = F.conv3d(x1, w1, b, stride=(1, 1, 1), padding=(0, 1, 1))
+        got1 = seedvr_mod._conv3d_via_conv2d(x1, w1, b, stride=(1, 1, 1), padding=(0, 1, 1))
+        self.assertTrue(torch.allclose(ref1, got1, atol=1e-5, rtol=1e-5))
+
+    def test_seedvr2_downsample3d_and_encoder3d_parity(self):
+        from comfy.ldm.seedvr.vae import Downsample3D, Encoder3D, MemoryState
+        torch.manual_seed(1)
+
+        class _FSM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ds_spatial = Downsample3D(16, temporal_down=False)
+                self.ds_temporal = Downsample3D(16, temporal_down=True)
+                self.enc = Encoder3D(3, 4, (16, 32), layers_per_block=1, norm_num_groups=8, temporal_down_num=1)
+
+        fsm = _FSM().eval()
+        for p in fsm.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+        self.assertFalse(hasattr(fsm.ds_spatial, "upscale_conv"))
+        self.assertFalse(hasattr(fsm.ds_temporal, "upscale_conv"))
+        seedvr_mod._patch_seedvr2_vae_module(fsm)
+
+        for ds in (fsm.ds_spatial, fsm.ds_temporal):
+            for shape in ((1, 16, 1, 64, 64), (1, 16, 1, 65, 64), (1, 16, 1, 64, 65), (1, 16, 1, 16, 16), (1, 16, 3, 16, 16)):
+                x = torch.randn(shape, dtype=torch.float32)
+                fsm._seedvr2d_enabled = False
+                ref = ds.run([x.clone()], MemoryState.DISABLED, {})
+                fsm._seedvr2d_enabled = True
+                got = ds.run([x.clone()], MemoryState.DISABLED, {})
+                self.assertEqual(ref.shape, got.shape)
+                self.assertTrue(torch.allclose(ref, got, atol=1e-4, rtol=1e-4))
+
+        x_enc = torch.randn((1, 3, 1, 32, 32), dtype=torch.float32)
+        fsm._seedvr2d_enabled = False
+        ref_enc = fsm.enc(x_enc.clone(), MemoryState.DISABLED, {}, head_frames=None)
+        fsm._seedvr2d_enabled = True
+        got_enc = fsm.enc(x_enc.clone(), MemoryState.DISABLED, {}, head_frames=None)
+        self.assertEqual(ref_enc.shape, got_enc.shape)
+        self.assertTrue(torch.allclose(ref_enc, got_enc, atol=1e-4, rtol=1e-4))
+
 
 class TestSamplersAndNoise(unittest.TestCase):
     def test_dmd2_flow_and_nonflow(self):

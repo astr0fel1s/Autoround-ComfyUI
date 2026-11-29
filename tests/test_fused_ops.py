@@ -488,12 +488,22 @@ class TestFusedOps(unittest.TestCase):
             self.assertGreater(F.cosine_similarity(ref.flatten(), got.float().flatten(), dim=0).item(), 0.9999)
             self.assertLess((ref - got.float()).abs().max().item(), 4e-2 if dt == torch.bfloat16 else 2e-2)
 
-        # bias=None
+        # bias=None & inplace=True (small single-pass and large two-stage)
         x_nb = torch.randn((1, 64, 32, 32), device=dev, dtype=torch.bfloat16)
         w_nb = torch.ones((64,), device=dev, dtype=torch.bfloat16)
         ref_nb = F.silu(F.group_norm(x_nb.float(), 16, w_nb.float(), None, 1e-6))
         got_nb = fused_ops.group_norm_silu(x_nb, w_nb, None, 16, eps=1e-6, act_silu=True)
         self.assertGreater(F.cosine_similarity(ref_nb.flatten(), got_nb.float().flatten(), dim=0).item(), 0.9999)
+
+        for ip_shape in ((1, 32, 1, 8, 8), (1, 128, 1, 128, 128)):
+            x_ip = torch.randn(ip_shape, device=dev, dtype=torch.bfloat16) * 0.5
+            w_ip = torch.randn((ip_shape[1],), device=dev, dtype=torch.bfloat16) + 1.0
+            b_ip = torch.randn((ip_shape[1],), device=dev, dtype=torch.bfloat16) * 0.1
+            ref_ip = fused_ops.group_norm_silu(x_ip.clone(), w_ip, b_ip, 32, eps=1e-6, act_silu=True, per_frame=True, inplace=False)
+            x_ptr = x_ip.data_ptr()
+            got_ip = fused_ops.group_norm_silu(x_ip, w_ip, b_ip, 32, eps=1e-6, act_silu=True, per_frame=True, inplace=True)
+            self.assertEqual(got_ip.data_ptr(), x_ptr)
+            self.assertTrue(torch.equal(ref_ip, got_ip))
 
         # 2. rms_norm_channel_silu parity vs Wan RMS_norm
         for shape, images, bias_flag, act_silu in [
@@ -619,6 +629,49 @@ class TestFusedOps(unittest.TestCase):
         self.assertGreater(F.cosine_similarity(ref_q_vae.float().flatten(), got_q_on.float().flatten(), dim=0).item(), 0.999)
         self.assertGreater(F.cosine_similarity(ref_q_vae.float().flatten(), got_q_on2.float().flatten(), dim=0).item(), 0.999)
         self.assertTrue(torch.allclose(ref_q_vae, got_q_off, atol=1e-4, rtol=1e-4))
+
+        # 5. SeedVR2 Encoder3D via VideoAutoencoderKLWrapper + SeedVR2DVAE on CUDA (bf16 & fp16)
+        from comfy.ldm.seedvr.vae import Encoder3D as SeedVR2Encoder3D, MemoryState, VideoAutoencoderKLWrapper
+
+        class _MiniSeedVR2VAE(VideoAutoencoderKLWrapper):
+            def __init__(self):
+                nn.Module.__init__(self)
+                self.encoder = SeedVR2Encoder3D(3, 4, (32, 64), layers_per_block=1, norm_num_groups=8, temporal_down_num=1)
+                self.current_patcher = None
+            def encode(self, x):
+                return self.encoder(x, MemoryState.DISABLED, {}, head_frames=None)
+
+        for dt in (torch.bfloat16, torch.float16):
+            sv_fsm = _MiniSeedVR2VAE().to(device=dev, dtype=dt).eval()
+            for p in sv_fsm.parameters():
+                if p.dtype.is_floating_point:
+                    torch.nn.init.normal_(p, std=0.05)
+            for nm in sv_fsm.modules():
+                if isinstance(nm, nn.GroupNorm):
+                    torch.nn.init.ones_(nm.weight)
+                    torch.nn.init.zeros_(nm.bias)
+            x_sv = torch.randn((1, 3, 1, 64, 64), device=dev, dtype=dt) * 0.2
+            with torch.no_grad():
+                ref_sv = sv_fsm.encode(x_sv)
+                sv_on, = node.patch_vae(_FakeQwenVAE(sv_fsm), enabled=True)
+                sv_off, = node.patch_vae(_FakeQwenVAE(sv_fsm), enabled=False)
+                # _FakeQwenVAE only wraps decode; test encode directly via scoped attribute
+                sv_on_enc = sv_on.encode(x_sv) if hasattr(sv_on, "encode") else sv_on.first_stage_model.encode(x_sv)
+            # Use encode-enabled wrapper
+            class _FakeSeedVR2VAE:
+                def __init__(self, fsm):
+                    self.first_stage_model = fsm
+                def clone(self):
+                    return _FakeSeedVR2VAE(self.first_stage_model)
+                def encode(self, x):
+                    return self.first_stage_model.encode(x)
+            sv_w_on, = node.patch_vae(_FakeSeedVR2VAE(sv_fsm), enabled=True)
+            sv_w_off, = node.patch_vae(_FakeSeedVR2VAE(sv_fsm), enabled=False)
+            with torch.no_grad():
+                got_sv_on = sv_w_on.encode(x_sv)
+                got_sv_off = sv_w_off.encode(x_sv)
+            self.assertGreater(F.cosine_similarity(ref_sv.float().flatten(), got_sv_on.float().flatten(), dim=0).item(), 0.999)
+            self.assertTrue(torch.allclose(ref_sv, got_sv_off, atol=1e-3, rtol=1e-3))
 
 
 if __name__ == "__main__":
