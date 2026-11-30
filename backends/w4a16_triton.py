@@ -1,20 +1,41 @@
+import inspect
 import os
 import torch
 import triton
 import triton.language as tl
 
+_AUTOTUNE_KW = (
+    {"cache_results": True}
+    if (
+        os.environ.get("AUTOROUND_AUTOTUNE_CACHE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+        and "cache_results" in inspect.signature(triton.autotune).parameters
+    )
+    else {}
+)
+
 try:
     from .w8a8_hip import (
+        _FUSED_LORA_EPILOGUE,
+        _apply_residual_torch,
+        _prepare_residual_gate,
         _quant_row_int8_single_pass_kernel,
         _quant_row_int8_two_pass_kernel,
+        _select_block_r,
         quantize_situ_int8,
     )
 except ImportError:
     from backends.w8a8_hip import (
+        _FUSED_LORA_EPILOGUE,
+        _apply_residual_torch,
+        _prepare_residual_gate,
         _quant_row_int8_single_pass_kernel,
         _quant_row_int8_two_pass_kernel,
+        _select_block_r,
         quantize_situ_int8,
     )
+
+_W4A8_LORA_EPILOGUE_MAX_RANK = 128
 
 _ENABLE_W4A8 = os.environ.get("AUTOROUND_W4A8", "1").strip().lower() not in (
     "0",
@@ -166,6 +187,7 @@ def _prune_w4a8_configs(configs, named_args, **kwargs):
     configs=_build_w4a16_configs(),
     key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP"],
     prune_configs_by={"early_config_prune": _prune_w4a16_configs},
+    **_AUTOTUNE_KW,
 )
 @triton.jit
 def _w4a16_gemm_kernel(
@@ -227,18 +249,27 @@ def _w4a16_gemm_kernel(
 
 @triton.autotune(
     configs=_build_w4a8_configs(),
-    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP"],
+    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP", "HAS_LORA", "BLOCK_R"],
     prune_configs_by={"early_config_prune": _prune_w4a8_configs},
+    restore_value=["c_ptr"],
+    **_AUTOTUNE_KW,
 )
 @triton.jit
 def _w4a8_gemm_kernel(
     a_ptr, x_sc_ptr, qw_ptr, qz_ptr, scales_ptr, bias_ptr, c_ptr,
-    M, N, K, M_BUCKET,
+    h_ptr, up_t_ptr, dora_ptr,
+    res_ptr, gate_ptr,
+    M, N, K, R, M_BUCKET,
+    gate_seq_len,
     stride_am, stride_ak, stride_qwk, stride_qwn,
     stride_qzg, stride_qzn, stride_sg, stride_sn,
     stride_cm, stride_cn,
+    stride_hm, stride_hr, stride_upr, stride_upn,
+    stride_rm, stride_rn, stride_gm, stride_gn,
     GROUP_SIZE: tl.constexpr, HAS_BIAS: tl.constexpr, SYM_ZP: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_LORA: tl.constexpr = False, HAS_DORA: tl.constexpr = False, HAS_RESIDUAL: tl.constexpr = False,
+    BLOCK_R: tl.constexpr = 16,
+    BLOCK_M: tl.constexpr = 64, BLOCK_N: tl.constexpr = 64, BLOCK_K: tl.constexpr = 64,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -289,8 +320,43 @@ def _w4a8_gemm_kernel(
     x_sc = tl.load(x_sc_ptr + offs_m, mask=m_mask, other=1.0).to(tl.float32)
     acc_f32 = acc_f32 * x_sc[:, None]
 
+    if HAS_LORA:
+        offs_r = tl.arange(0, BLOCK_R)
+        for r in range(0, R, BLOCK_R):
+            cur_r = r + offs_r
+            r_mask = cur_r < R
+            h_tile = tl.load(
+                h_ptr + offs_m[:, None] * stride_hm + cur_r[None, :] * stride_hr,
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            up_tile = tl.load(
+                up_t_ptr + cur_r[:, None] * stride_upr + offs_n[None, :] * stride_upn,
+                mask=r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            acc_f32 = tl.dot(h_tile, up_tile, acc=acc_f32, out_dtype=tl.float32)
+
+    if HAS_DORA:
+        dora_sc = tl.load(dora_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+        acc_f32 = acc_f32 * dora_sc[None, :]
+
     if HAS_BIAS:
         acc_f32 += tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)[None, :]
+
+    if HAS_RESIDUAL:
+        res_tile = tl.load(
+            res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :] * stride_rn,
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        gate_row = offs_m // gate_seq_len
+        gate_tile = tl.load(
+            gate_ptr + gate_row[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc_f32 = res_tile + acc_f32 * gate_tile
 
     c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, acc_f32.to(c_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
@@ -457,6 +523,13 @@ class TritonW4A16Linear(torch.nn.Module):
         bias: torch.Tensor | None,
         orig_shape,
         out_dtype: torch.dtype,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
     ) -> torch.Tensor:
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
@@ -483,22 +556,106 @@ class TritonW4A16Linear(torch.nn.Module):
                 num_warps=4,
             )
 
-        out = torch.empty((M, N), device=dev, dtype=out_dtype)
+        out = self._launch_w4a8_gemm(
+            x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+        )
+        return out.reshape(*orig_shape[:-1], N)
+
+    def _launch_w4a8_gemm(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        qw: torch.Tensor,
+        qz: torch.Tensor,
+        sc: torch.Tensor,
+        bias: torch.Tensor | None,
+        M: int,
+        N: int,
+        K: int,
+        out_dtype: torch.dtype,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> torch.Tensor:
+        dev = x_int8.device
+        has_residual = residual is not None and residual_scale is not None
+        res_info = (
+            _prepare_residual_gate(residual, residual_scale, M, N, dev, out_dtype, residual_inplace)
+            if has_residual
+            else None
+        )
+        fuse_res = res_info is not None
+        if fuse_res:
+            res_2d, gate_2d, gate_seq_len, sgm, sgn, can_inplace = res_info
+            out = res_2d if can_inplace else torch.empty((M, N), device=dev, dtype=out_dtype)
+            res_arg, gate_arg = res_2d, gate_2d
+            srm, srn = res_2d.stride(0), res_2d.stride(1)
+        else:
+            out = torch.empty((M, N), device=dev, dtype=out_dtype)
+            res_arg = gate_arg = out
+            gate_seq_len, srm, srn, sgm, sgn = 1, 0, 0, 0, 0
+
+        has_lora = lora_h is not None and lora_up_t is not None
+        has_dora = dora_scale is not None
+        if has_lora:
+            if not lora_h.is_contiguous():
+                lora_h = lora_h.contiguous()
+            if not lora_up_t.is_contiguous():
+                lora_up_t = lora_up_t.contiguous()
+            R = lora_h.shape[1]
+            br = block_r if block_r is not None else _select_block_r(R)
+            h_arg, up_arg = lora_h, lora_up_t
+            shm, shr = lora_h.stride(0), lora_h.stride(1)
+            supr, supn = lora_up_t.stride(0), lora_up_t.stride(1)
+        else:
+            R = 0
+            br = 16
+            h_arg = up_arg = out
+            shm = shr = supr = supn = 0
+
+        if has_dora:
+            if dora_scale.device != dev:
+                dora_scale = dora_scale.to(dev, non_blocking=True)
+            dora_arg = dora_scale.reshape(-1)
+            if not dora_arg.is_contiguous():
+                dora_arg = dora_arg.contiguous()
+        else:
+            dora_arg = out
+
         grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
         _w4a8_gemm_kernel[grid](
             x_int8, x_sc, qw, qz, sc,
-            bias if bias is not None else x_2d, out,
-            M, N, K, _bucket_m(M),
+            bias if bias is not None else out, out,
+            h_arg, up_arg, dora_arg,
+            res_arg, gate_arg,
+            M, N, K, R, _bucket_m(M),
+            gate_seq_len,
             x_int8.stride(0), x_int8.stride(1),
             qw.stride(0), qw.stride(1),
             qz.stride(0), qz.stride(1),
             sc.stride(0), sc.stride(1),
             out.stride(0), out.stride(1),
+            shm, shr, supr, supn,
+            srm, srn, sgm, sgn,
             GROUP_SIZE=self.group_size,
             HAS_BIAS=(bias is not None),
             SYM_ZP=self._is_sym_zp(qz),
+            HAS_LORA=has_lora,
+            HAS_DORA=has_dora,
+            HAS_RESIDUAL=fuse_res,
+            BLOCK_R=br,
         )
-        return out.reshape(*orig_shape[:-1], N)
+        if has_residual and not fuse_res:
+            return _apply_residual_torch(
+                out.reshape(residual.shape), residual, residual_scale, residual_inplace
+            ).reshape(M, N)
+        return out
 
     def _forward_splitk(
         self,
@@ -574,6 +731,81 @@ class TritonW4A16Linear(torch.nn.Module):
     def get_m_pad(self, M: int) -> int | None:
         return None
 
+    def can_fuse_epilogue(self, M: int, R: int, is_cuda: bool = True) -> bool:
+        return _FUSED_LORA_EPILOGUE and self.can_use_prequant(M, is_cuda) and R <= _W4A8_LORA_EPILOGUE_MAX_RANK
+
+    def forward_prequant_with_epilogue(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        orig_shape,
+        out_dtype: torch.dtype,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
+        M = x_sc.shape[0]
+        R = lora_h.shape[1] if lora_h is not None else 0
+        if not self.can_fuse_epilogue(M, R, x_int8.is_cuda):
+            return self.forward_prequant(x_int8, x_sc, orig_shape, out_dtype), False
+        K, N = self.in_features, self.out_features
+        dev = x_int8.device
+        if self.qweight.device != dev:
+            qw = self.qweight.to(dev, non_blocking=True)
+            qz = self.qzeros.to(dev, non_blocking=True)
+            sc = self.scales.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
+        eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
+        out = self._launch_w4a8_gemm(
+            x_int8, x_sc, qw, qz, sc, bias, M, N, K, eff_dtype,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+        )
+        return out.reshape(*orig_shape, N), True
+
+    def forward_with_epilogue(
+        self,
+        x: torch.Tensor,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
+        orig_shape, orig_dtype = x.shape, x.dtype
+        M = x.numel() // self.in_features if x.numel() > 0 else 0
+        R = lora_h.shape[1] if lora_h is not None else 0
+        if not self.can_fuse_epilogue(M, R, x.is_cuda):
+            return self.forward(x), False
+
+        x_2d = x.reshape(M, self.in_features)
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        dev = x_2d.device
+        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
+        if self.qweight.device != dev:
+            qw = self.qweight.to(dev, non_blocking=True)
+            qz = self.qzeros.to(dev, non_blocking=True)
+            sc = self.scales.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
+        out = self._forward_w4a8(
+            x_2d, qw, qz, sc, bias, orig_shape, eff_dtype,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+        )
+        return out, True
+
     def forward_prequant(
         self,
         x_int8: torch.Tensor,
@@ -592,21 +824,7 @@ class TritonW4A16Linear(torch.nn.Module):
         else:
             qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
 
-        out = torch.empty((M, N), device=dev, dtype=out_dtype)
-        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
-        _w4a8_gemm_kernel[grid](
-            x_int8, x_sc, qw, qz, sc,
-            bias if bias is not None else out, out,
-            M, N, K, _bucket_m(M),
-            x_int8.stride(0), x_int8.stride(1),
-            qw.stride(0), qw.stride(1),
-            qz.stride(0), qz.stride(1),
-            sc.stride(0), sc.stride(1),
-            out.stride(0), out.stride(1),
-            GROUP_SIZE=self.group_size,
-            HAS_BIAS=(bias is not None),
-            SYM_ZP=self._is_sym_zp(qz),
-        )
+        out = self._launch_w4a8_gemm(x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype)
         return out.reshape(*orig_shape, N)
 
     def forward_situ(self, x: torch.Tensor) -> torch.Tensor:

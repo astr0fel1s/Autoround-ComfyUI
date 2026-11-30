@@ -673,6 +673,621 @@ class TestFusedOps(unittest.TestCase):
             self.assertGreater(F.cosine_similarity(ref_sv.float().flatten(), got_sv_on.float().flatten(), dim=0).item(), 0.999)
             self.assertTrue(torch.allclose(ref_sv, got_sv_off, atol=1e-3, rtol=1e-3))
 
+    def test_fused_lora_dora_epilogue_w8a8_and_w4a8(self):
+        torch.manual_seed(7)
+        dev = torch.device("cuda")
+        K, N = 256, 128
+
+        def _make_pair(use_w4: bool, with_bias: bool):
+            if use_w4:
+                ql = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=with_bias).to(dev)
+                ql.qweight.random_(-(2**31), 2**31 - 1)
+                ql.qzeros.fill_(0x77777777)
+                ql.scales.copy_(torch.randn_like(ql.scales) * 0.02)
+                if with_bias:
+                    ql.bias.normal_(0, 0.01)
+            else:
+                ql = w8_mod.HipW8A8Linear(K, N, bias=with_bias).to(dev)
+                ql.weight.random_(-127, 127)
+                ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.02 + 0.001)
+                if with_bias:
+                    ql.bias.normal_(0, 0.01)
+            return ql, patcher_mod.AutoRoundLinear(ql).to(dev)
+
+        def _attach_ranks(ar, ranks, with_dora=False, with_lokr=False):
+            ar.patches = [
+                (torch.randn((N, r), device=dev, dtype=torch.bfloat16) * 0.03,
+                 torch.randn((r, K), device=dev, dtype=torch.bfloat16) * 0.03,
+                 float(r) * 2.0, 0.8)
+                for r in ranks
+            ]
+            ar.dora_scales = [torch.rand((N,), device=dev, dtype=torch.float32) * 0.5 + 0.75] if with_dora else []
+            if with_lokr:
+                ar.lokr_patches = [(torch.randn((2, 2), device=dev, dtype=torch.bfloat16) * 0.02,
+                                    torch.randn((N // 2, K // 2), device=dev, dtype=torch.bfloat16) * 0.02,
+                                    None, None, 0.5)]
+            else:
+                ar.lokr_patches = []
+            ar.merge_patches(device=dev)
+
+        def _unfused_ref(ar, x_in, x_i8=None, x_sc=None, x_bf=None):
+            prev_w8 = w8_mod._FUSED_LORA_EPILOGUE
+            prev_w4 = w4_mod._FUSED_LORA_EPILOGUE
+            w8_mod._FUSED_LORA_EPILOGUE = False
+            w4_mod._FUSED_LORA_EPILOGUE = False
+            try:
+                if x_i8 is not None:
+                    return ar.forward_prequant(x_i8, x_sc, x_bf, x_in.shape[:-1], torch.bfloat16)
+                return ar(x_in)
+            finally:
+                w8_mod._FUSED_LORA_EPILOGUE = prev_w8
+                w4_mod._FUSED_LORA_EPILOGUE = prev_w4
+
+        for use_w4 in (False, True):
+            M = 1024
+            x = torch.randn((1, M, K), device=dev, dtype=torch.bfloat16) * 0.2
+            x_2d = x.reshape(M, K)
+            x_i8, x_sc = w8_mod.quantize_row_int8(x_2d)
+
+            # Single R=16, non-multiple-of-16 R=24, stacked R=32, R=96, DoRA+bias, DoRA-only+bias
+            configs = [
+                ([16], False, False),
+                ([24], False, True),
+                ([16, 16], False, False),
+                ([32, 64], True, True),
+                ([], True, True),
+            ]
+            for ranks, with_dora, with_bias in configs:
+                ql, ar = _make_pair(use_w4, with_bias)
+                _attach_ranks(ar, ranks, with_dora=with_dora)
+                ref_fwd = _unfused_ref(ar, x)
+                got_fwd = ar(x)
+                self.assertGreater(F.cosine_similarity(ref_fwd.float().flatten(), got_fwd.float().flatten(), dim=0).item(), 0.9999)
+                self.assertTrue(torch.allclose(ref_fwd, got_fwd, atol=3e-2, rtol=1e-2))
+
+                ref_pq = _unfused_ref(ar, x, x_i8, x_sc, x_2d)
+                got_pq = ar.forward_prequant(x_i8, x_sc, x_2d, (1, M), torch.bfloat16)
+                self.assertGreater(F.cosine_similarity(ref_pq.float().flatten(), got_pq.float().flatten(), dim=0).item(), 0.9999)
+                self.assertTrue(torch.allclose(ref_pq, got_pq, atol=3e-2, rtol=1e-2))
+
+            # Fallback checks: LoRA + LoKr, R > max_rank (144), and M < 1024 for W4A8
+            ql, ar = _make_pair(use_w4, True)
+            _attach_ranks(ar, [16], with_dora=True, with_lokr=True)
+            ref_lokr = _unfused_ref(ar, x)
+            got_lokr = ar(x)
+            self.assertTrue(torch.allclose(ref_lokr, got_lokr, atol=1e-4, rtol=1e-4))
+
+            ql_big, ar_big = _make_pair(use_w4, False)
+            _attach_ranks(ar_big, [144], with_dora=False)
+            self.assertFalse(ql_big.can_fuse_epilogue(M, 144, True))
+            ref_big = _unfused_ref(ar_big, x)
+            got_big = ar_big(x)
+            self.assertTrue(torch.allclose(ref_big, got_big, atol=1e-4, rtol=1e-4))
+
+            if use_w4:
+                x_sm = torch.randn((1, 256, K), device=dev, dtype=torch.bfloat16) * 0.2
+                _attach_ranks(ar_big, [16], with_dora=True)
+                self.assertFalse(ql_big.can_fuse_epilogue(256, 16, True))
+                ref_sm = _unfused_ref(ar_big, x_sm)
+                got_sm = ar_big(x_sm)
+                self.assertTrue(torch.allclose(ref_sm, got_sm, atol=1e-4, rtol=1e-4))
+
+    def test_int8_lora_down_and_prequant_without_bf16(self):
+        torch.manual_seed(11)
+        dev = torch.device("cuda")
+
+        # 1. Standalone int8_lora_down parity across shapes & M_pad > M
+        for M, K, R in [(16, 256, 8), (64, 256, 16), (257, 3072, 24), (1024, 3072, 32), (1024, 3072, 64), (1024, 3072, 96)]:
+            x_bf = torch.randn((M, K), device=dev, dtype=torch.bfloat16) * 0.25
+            m_pad = ((M + 31) // 32) * 32 + 32
+            x_i8, x_sc = w8_mod.quantize_row_int8(x_bf, M_pad=m_pad)
+            down_t = torch.randn((K, R), device=dev, dtype=torch.bfloat16) * 0.03
+
+            got = w8_mod.int8_lora_down(x_i8, x_sc, down_t)
+            ref_i8 = ((x_i8[:M].float() * x_sc[:, None]) @ down_t.float()).to(torch.bfloat16)
+            ref_bf = x_bf @ down_t
+            self.assertEqual(got.shape, (M, R))
+            self.assertEqual(got.dtype, torch.bfloat16)
+            self.assertGreater(F.cosine_similarity(ref_i8.float().flatten(), got.float().flatten(), dim=0).item(), 0.99995)
+            self.assertTrue(torch.allclose(ref_i8, got, atol=6e-2, rtol=2e-2))
+            self.assertGreater(F.cosine_similarity(ref_bf.float().flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+        # 2. forward_prequant(..., x_bf16=None) on W8A8 & W4A8 (epilogue + unfused fallback) + needs_prequant_bf16
+        K, N, M = 256, 128, 1024
+        x = torch.randn((1, M, K), device=dev, dtype=torch.bfloat16) * 0.2
+        x_2d = x.reshape(M, K)
+        x_i8, x_sc = w8_mod.quantize_row_int8(x_2d, M_pad=M + 32)
+
+        for use_w4 in (False, True):
+            if use_w4:
+                ql = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+                ql.qweight.random_(-(2**31), 2**31 - 1)
+                ql.qzeros.fill_(0x77777777)
+                ql.scales.copy_(torch.randn_like(ql.scales) * 0.02)
+            else:
+                ql = w8_mod.HipW8A8Linear(K, N, bias=True).to(dev)
+                ql.weight.random_(-127, 127)
+                ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.02 + 0.001)
+            ql.bias.normal_(0, 0.01)
+            ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+            ar.patches = [
+                (torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.03,
+                 torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.03, 32.0, 0.8),
+                (torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.03,
+                 torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.03, 32.0, 0.8),
+            ]
+            ar.dora_scales = [torch.rand((N,), device=dev, dtype=torch.float32) * 0.5 + 0.75]
+            ar.merge_patches(device=dev)
+
+            self.assertFalse(ar.needs_prequant_bf16(1024, True))
+            self.assertTrue(ar.needs_prequant_bf16(256, True))
+
+            ref_bf = ar.forward_prequant(x_i8, x_sc, x_2d, (1, M), torch.bfloat16)
+            got_nobf = ar.forward_prequant(x_i8, x_sc, None, (1, M), torch.bfloat16)
+            self.assertGreater(F.cosine_similarity(ref_bf.float().flatten(), got_nobf.float().flatten(), dim=0).item(), 0.9999)
+            self.assertTrue(torch.allclose(ref_bf, got_nobf, atol=3e-2, rtol=1e-2))
+
+            prev_w8, prev_w4 = w8_mod._FUSED_LORA_EPILOGUE, w4_mod._FUSED_LORA_EPILOGUE
+            w8_mod._FUSED_LORA_EPILOGUE = False
+            w4_mod._FUSED_LORA_EPILOGUE = False
+            try:
+                got_fallback = ar.forward_prequant(x_i8, x_sc, None, (1, M), torch.bfloat16)
+            finally:
+                w8_mod._FUSED_LORA_EPILOGUE = prev_w8
+                w4_mod._FUSED_LORA_EPILOGUE = prev_w4
+            self.assertGreater(F.cosine_similarity(ref_bf.float().flatten(), got_fallback.float().flatten(), dim=0).item(), 0.9999)
+
+            # High rank R=96, LoKr, and _INT8_LORA_DOWN=False all require bf16
+            ar.patches = [(torch.randn((N, 96), device=dev, dtype=torch.bfloat16) * 0.02,
+                           torch.randn((96, K), device=dev, dtype=torch.bfloat16) * 0.02, 96.0, 1.0)]
+            ar.merge_patches(device=dev)
+            self.assertTrue(ar.needs_prequant_bf16(1024, True))
+
+            ar.patches = [(torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.02,
+                           torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.02, 16.0, 1.0)]
+            ar.lokr_patches = [(torch.randn((2, 2), device=dev, dtype=torch.bfloat16) * 0.02,
+                                torch.randn((N // 2, K // 2), device=dev, dtype=torch.bfloat16) * 0.02, None, None, 0.5)]
+            ar.merge_patches(device=dev)
+            self.assertTrue(ar.needs_prequant_bf16(1024, True))
+
+            ar.lokr_patches = []
+            ar.merge_patches(device=dev)
+            prev_flag = w8_mod._INT8_LORA_DOWN
+            w8_mod._INT8_LORA_DOWN = False
+            try:
+                self.assertTrue(ar.needs_prequant_bf16(1024, True))
+            finally:
+                w8_mod._INT8_LORA_DOWN = prev_flag
+
+        # 3. Horizontal QKV fusion with LoRA and x_bf=None
+        amod = nn.Module()
+        amod.n_heads = 2
+        amod.head_dim = 64
+        for name in ("q_proj", "k_proj", "v_proj"):
+            ql = w8_mod.HipW8A8Linear(K, N, bias=False).to(dev)
+            ql.weight.random_(-127, 127)
+            ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.02 + 0.001)
+            ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+            ar.patches = [(torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.03,
+                           torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.03, 16.0, 0.9)]
+            ar.merge_patches(device=dev)
+            setattr(amod, name, ar)
+
+        out_bf = fused_ops._self_attn_fused_qkv_prequant(amod, x_i8, x_sc, x_2d, (1, M), torch.bfloat16)
+        out_nobf = fused_ops._self_attn_fused_qkv_prequant(amod, x_i8, x_sc, None, (1, M), torch.bfloat16)
+        self.assertIsNotNone(out_bf)
+        self.assertIsNotNone(out_nobf)
+        self.assertGreater(F.cosine_similarity(out_bf.float().flatten(), out_nobf.float().flatten(), dim=0).item(), 0.9999)
+        self.assertTrue(torch.allclose(out_bf, out_nobf, atol=3e-2, rtol=1e-2))
+
+    def test_fused_gated_residual_epilogue_w8a8_and_w4a8(self):
+        torch.manual_seed(17)
+        dev = torch.device("cuda")
+        K, N = 256, 128
+
+        def _make_ar(use_w4: bool, with_bias: bool, with_lora: bool, with_dora: bool):
+            if use_w4:
+                ql = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=with_bias).to(dev)
+                ql.qweight.random_(-(2**31), 2**31 - 1)
+                ql.qzeros.fill_(0x77777777)
+                ql.scales.copy_(torch.randn_like(ql.scales) * 0.02)
+            else:
+                ql = w8_mod.HipW8A8Linear(K, N, bias=with_bias).to(dev)
+                ql.weight.random_(-127, 127)
+                ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.02 + 0.001)
+            if with_bias:
+                ql.bias.normal_(0, 0.01)
+            ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+            if with_lora:
+                ar.patches = [
+                    (torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.03,
+                     torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.03, 32.0, 0.8),
+                ]
+            if with_dora:
+                ar.dora_scales = [torch.rand((N,), device=dev, dtype=torch.float32) * 0.5 + 0.75]
+            ar.merge_patches(device=dev)
+            return ar
+
+        for use_w4 in (False, True):
+            for with_lora, with_dora, with_bias in [
+                (False, False, False),
+                (True, False, True),
+                (True, True, True),
+            ]:
+                ar = _make_ar(use_w4, with_bias, with_lora, with_dora)
+
+                # B=1 (1, 1024, K), gate (1, 1, N) and (1, 1024, N)
+                x1 = torch.randn((1, 1024, K), device=dev, dtype=torch.bfloat16) * 0.2
+                x1_i8, x1_sc = w8_mod.quantize_row_int8(x1.reshape(1024, K))
+                res1 = torch.randn((1, 1024, N), device=dev, dtype=torch.bfloat16) * 0.3
+                base1 = ar.forward_prequant(x1_i8, x1_sc, None, (1, 1024), torch.bfloat16)
+
+                for g_shape in ((1, 1, N), (1, 1024, N)):
+                    gate = torch.randn(g_shape, device=dev, dtype=torch.bfloat16) * 0.5
+                    ref = res1 + base1 * gate
+                    res_oop = res1.clone()
+                    got_oop = ar.forward_prequant(
+                        x1_i8, x1_sc, None, (1, 1024), torch.bfloat16,
+                        residual=res_oop, residual_scale=gate, residual_inplace=False,
+                    )
+                    self.assertTrue(torch.allclose(res_oop, res1, atol=0, rtol=0))
+                    self.assertTrue(torch.allclose(ref, got_oop, atol=3e-2, rtol=1e-2))
+
+                    res_ip = res1.clone()
+                    got_ip = ar.forward_prequant(
+                        x1_i8, x1_sc, None, (1, 1024), torch.bfloat16,
+                        residual=res_ip, residual_scale=gate, residual_inplace=True,
+                    )
+                    self.assertEqual(got_ip.data_ptr(), res_ip.data_ptr())
+                    self.assertTrue(torch.allclose(ref, got_ip, atol=3e-2, rtol=1e-2))
+
+                # B=2 (2, 512, K), gates (2, 1, N), (2, 512, N), (1, 1, N), scalar, and non-prefix (1, 512, N)
+                x2 = torch.randn((2, 512, K), device=dev, dtype=torch.bfloat16) * 0.2
+                x2_i8, x2_sc = w8_mod.quantize_row_int8(x2.reshape(1024, K))
+                res2 = torch.randn((2, 512, N), device=dev, dtype=torch.bfloat16) * 0.3
+                base2 = ar.forward_prequant(x2_i8, x2_sc, None, (2, 512), torch.bfloat16)
+
+                for gate in (
+                    torch.randn((2, 1, N), device=dev, dtype=torch.bfloat16) * 0.5,
+                    torch.randn((2, 512, N), device=dev, dtype=torch.bfloat16) * 0.5,
+                    torch.randn((1, 1, N), device=dev, dtype=torch.bfloat16) * 0.5,
+                    0.5,
+                    torch.randn((1, 512, N), device=dev, dtype=torch.bfloat16) * 0.5,  # non-prefix fallback
+                ):
+                    ref2 = res2 + base2 * gate
+                    res2_ip = res2.clone()
+                    got2_ip = ar.forward_prequant(
+                        x2_i8, x2_sc, None, (2, 512), torch.bfloat16,
+                        residual=res2_ip, residual_scale=gate, residual_inplace=True,
+                    )
+                    self.assertEqual(got2_ip.data_ptr(), res2_ip.data_ptr())
+                    self.assertGreater(F.cosine_similarity(ref2.float().flatten(), got2_ip.float().flatten(), dim=0).item(), 0.9999)
+                    self.assertTrue(torch.allclose(ref2, got2_ip, atol=3e-2, rtol=1e-2))
+
+                # Anima 5D FP32 residual path (B=2, T=2, H=16, W=16)
+                res5 = torch.randn((2, 2, 16, 16, N), device=dev, dtype=torch.float32) * 0.3
+                gate5 = torch.randn((2, 2, 1, 1, N), device=dev, dtype=torch.float32) * 0.5
+                ref5 = res5 + base2.reshape(2, 2, 16, 16, N).float() * gate5
+                res5_ip = res5.clone()
+                got5 = ar.forward_prequant(
+                    x2_i8, x2_sc, None, (2, 2, 16, 16), torch.float32,
+                    residual=res5_ip, residual_scale=gate5, residual_inplace=True,
+                )
+                self.assertEqual(got5.dtype, torch.float32)
+                self.assertEqual(got5.data_ptr(), res5_ip.data_ptr())
+                self.assertGreater(F.cosine_similarity(ref5.flatten(), got5.flatten(), dim=0).item(), 0.9999)
+
+            # Fallback checks: LoKr, M < 1024 on W4A8, and linear_input_act(..., "situ", _residual_inplace=True)
+            ar_fb = _make_ar(use_w4, True, True, True)
+            x_2k = torch.randn((1, 1024, 2 * K), device=dev, dtype=torch.bfloat16) * 0.2
+            res_s = torch.randn((1, 1024, N), device=dev, dtype=torch.bfloat16) * 0.3
+            gate_s = torch.randn((1, 1, N), device=dev, dtype=torch.bfloat16) * 0.5
+            ref_s = res_s + comfy.ops.linear_input_act(ar_fb, x_2k, "situ") * gate_s
+            res_s_ip = res_s.clone()
+            got_s = comfy.ops.linear_input_act(
+                ar_fb, x_2k, "situ", residual=res_s_ip, residual_scale=gate_s, _residual_inplace=True
+            )
+            self.assertEqual(got_s.data_ptr(), res_s_ip.data_ptr())
+            self.assertGreater(F.cosine_similarity(ref_s.float().flatten(), got_s.float().flatten(), dim=0).item(), 0.9999)
+
+            ar_fb.lokr_patches = [(torch.randn((2, 2), device=dev, dtype=torch.bfloat16) * 0.02,
+                                   torch.randn((N // 2, K // 2), device=dev, dtype=torch.bfloat16) * 0.02, None, None, 0.5)]
+            ar_fb.merge_patches(device=dev)
+            x_sm = torch.randn((1, 256, K), device=dev, dtype=torch.bfloat16) * 0.2
+            res_sm = torch.randn((1, 256, N), device=dev, dtype=torch.bfloat16) * 0.3
+            gate_sm = torch.randn((1, 1, N), device=dev, dtype=torch.bfloat16) * 0.5
+            ref_sm = torch.addcmul(res_sm, ar_fb(x_sm), gate_sm)
+            got_sm = ar_fb(x_sm, residual=res_sm.clone(), residual_scale=gate_sm, residual_inplace=True)
+            self.assertTrue(torch.allclose(ref_sm, got_sm, atol=1e-4, rtol=1e-4))
+
+    def test_moss_fused_attention_horizontal_qkv_and_nag_parity(self):
+        torch.manual_seed(23)
+        dev = torch.device("cuda")
+        from comfy.ldm.moss_image.model import MOSSImage
+        apply_moss_nag = importlib.import_module(f"{_PKG_NAME}.nag.moss").apply_moss_nag
+
+        def _make_ar(K, N, use_w4=False, with_lora=True):
+            if use_w4:
+                ql = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=False).to(dev)
+                ql.qweight.random_(-(2**31), 2**31 - 1)
+                ql.qzeros.fill_(0x77777777)
+                ql.scales.copy_(torch.randn_like(ql.scales) * 0.02)
+            else:
+                ql = w8_mod.HipW8A8Linear(K, N, bias=False).to(dev)
+                ql.weight.random_(-127, 127)
+                ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.01 + 0.002)
+            ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+            if with_lora:
+                _attach_test_lora_dora(ar, dev, with_dora=False)
+            return ar
+
+        # 1. MOSS Block parity: fused_qkv=True & fused_qkv=False (horizontal QKV), W8A8 & W4A8, B=1 & B=2, ref_kv fallback
+        for fused_qkv in (True, False):
+            for use_w4 in (False, True):
+                dm = MOSSImage(
+                    dim=256, ffn_dim=512, num_heads=4, num_layers=2, text_dim=128,
+                    latent_channels=16, fused_qkv=fused_qkv, dtype=torch.bfloat16, device=dev,
+                    operations=comfy.ops.disable_weight_init,
+                ).to(device=dev, dtype=torch.bfloat16)
+                for p in dm.parameters():
+                    torch.nn.init.ones_(p)
+                for blk in dm.layers:
+                    if fused_qkv:
+                        blk.proj["qkv"] = _make_ar(256, 768, use_w4=use_w4)
+                    else:
+                        for k in ("q", "k", "v"):
+                            blk.proj[k] = _make_ar(256, 256, use_w4=use_w4)
+                    blk.proj["o"] = _make_ar(256, 256, use_w4=use_w4)
+                    blk.proj["ffn_up_gate"] = _make_ar(256, 1024, use_w4=use_w4)
+                    blk.proj["ffn_down"] = _make_ar(512, 256, use_w4=use_w4)
+
+                for B in (1, 2):
+                    H, W, txt_len = 8, 8, 8
+                    # M = B * (64 + 8) = 72 or 144; also test M=1024 for W4A8 prequant path
+                    if use_w4 and B == 1:
+                        H, W, txt_len = 32, 32, 8
+                    x_seq = torch.randn((B, H * W + txt_len, 256), device=dev, dtype=torch.bfloat16) * 0.2
+                    mod = [torch.randn((B, 1, 256), device=dev, dtype=torch.bfloat16) * 0.1 for _ in range(6)]
+                    pe = dm.rope(H, W, txt_len, dev)
+
+                    prev_flag = fused_ops._AUTOROUND_FUSED_OPS
+                    fused_ops._AUTOROUND_FUSED_OPS = False
+                    try:
+                        ref = dm.layers[0](x_seq.clone(), mod, pe)
+                    finally:
+                        fused_ops._AUTOROUND_FUSED_OPS = prev_flag
+
+                    fused_ops._patch_moss_blocks(dm)
+                    got = dm.layers[0](x_seq.clone(), mod, pe)
+                    self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.998)
+                    if not fused_qkv and (not use_w4 or x_seq.shape[0] * x_seq.shape[1] >= 1024):
+                        self.assertIsNotNone(getattr(dm.layers[0], "_autoround_fused_qkv", None))
+
+                    # ref_kv fallback check
+                    if B == 1 and not use_w4:
+                        ref_kv = torch.randn((B, 2, 4, 256), device=dev, dtype=torch.bfloat16) * 0.1
+                        ref_rk = dm.layers[0](x_seq.clone(), mod, pe, ref_kv=ref_kv)
+                        self.assertEqual(ref_rk.shape, x_seq.shape)
+
+                if not fused_qkv:
+                    fused_ops.clear_fused_caches(dm)
+                    self.assertIsNone(getattr(dm.layers[0], "_autoround_fused_qkv", None))
+
+        # 2. AutoRoundNAG on MOSS (global + regional spatial_mask, B=1 & B=2) BHSD vs eager 3D parity
+        class _DummyMS:
+            def percent_to_sigma(self, p):
+                return 1.0 - p
+
+        class _DummyMP:
+            def __init__(self, dm):
+                self.model = types.SimpleNamespace(diffusion_model=dm)
+                self.object_patches = {}
+                self.wrappers = []
+
+            def get_model_object(self, name):
+                return _DummyMS()
+
+            def add_object_patch(self, key, fn):
+                self.object_patches[key] = fn
+
+            def add_wrapper_with_key(self, mp_type, key, fn):
+                self.wrappers.append((mp_type, fn))
+
+            def add_callback_with_key(self, *args, **kwargs):
+                pass
+
+        for with_spatial_mask in (False, True):
+            for B in (1, 2):
+                dm = MOSSImage(
+                    dim=256, ffn_dim=512, num_heads=4, num_layers=2, text_dim=128,
+                    latent_channels=16, fused_qkv=False, dtype=torch.bfloat16, device=dev,
+                    operations=comfy.ops.disable_weight_init,
+                ).to(device=dev, dtype=torch.bfloat16)
+                for p in dm.parameters():
+                    torch.nn.init.ones_(p)
+                for blk in dm.layers:
+                    for k in ("q", "k", "v", "o"):
+                        blk.proj[k] = _make_ar(256, 256, use_w4=False, with_lora=True)
+                    blk.proj["ffn_up_gate"] = _make_ar(256, 1024, use_w4=False, with_lora=True)
+                    blk.proj["ffn_down"] = _make_ar(512, 256, use_w4=False, with_lora=True)
+                fused_ops._patch_moss_blocks(dm)
+
+                H, W, txt_len, neg_len = 8, 8, 8, 6
+                img_len = H * W
+                x_seq = torch.randn((B, img_len + txt_len, 256), device=dev, dtype=torch.bfloat16) * 0.2
+                mod = [torch.randn((B, 1, 256), device=dev, dtype=torch.bfloat16) * 0.1 for _ in range(6)]
+                pe = dm.rope(H, W, txt_len, dev)
+
+                cond_dict = {}
+                if with_spatial_mask:
+                    m_spatial = torch.zeros((1, 1, H, W), device=dev, dtype=torch.float32)
+                    m_spatial[:, :, :4, :4] = 1.0
+                    cond_dict["mask"] = m_spatial
+                    cond_dict["mask_strength"] = 1.0
+                nag_neg = [(torch.randn((1, neg_len, 128), device=dev, dtype=torch.bfloat16) * 0.2, cond_dict)]
+
+                mp = _DummyMP(dm)
+                self.assertTrue(apply_moss_nag(mp, nag_neg, nag_scale=3.0, nag_tau=2.5, nag_alpha=0.5, start_percent=0.0, end_percent=1.0))
+
+                for _, wfn in mp.wrappers:
+                    if hasattr(wfn, "__name__") and "apply_model" in wfn.__name__:
+                        wfn(lambda *a, **kw: None, torch.zeros((B, 16, H, W), device=dev), torch.tensor([0.5], device=dev), transformer_options={})
+
+                def _run_dm_nag(x_in):
+                    for _, wfn in mp.wrappers:
+                        if hasattr(wfn, "__name__") and "diffusion_model" in wfn.__name__:
+                            return wfn(
+                                lambda *a, **kw: mp.object_patches["diffusion_model.layers.0.forward"](x_in, mod, pe),
+                                torch.zeros((B, 16, H, W), device=dev, dtype=torch.bfloat16),
+                                torch.tensor([0.5], device=dev),
+                                context=torch.zeros((B, txt_len, 128), device=dev, dtype=torch.bfloat16),
+                            )
+
+                got_bhsd = _run_dm_nag(x_seq.clone())
+
+                # Force eager 3D fallback in nag/moss.py via k_norm.eps != q_norm.eps (1e-6 + 1e-12)
+                orig_k_eps = dm.layers[0].k_norm.eps
+                dm.layers[0].k_norm.eps = orig_k_eps + 1e-12
+                try:
+                    ref_3d = _run_dm_nag(x_seq.clone())
+                finally:
+                    dm.layers[0].k_norm.eps = orig_k_eps
+
+                self.assertGreater(F.cosine_similarity(ref_3d.float().flatten(), got_bhsd.float().flatten(), dim=0).item(), 0.999)
+
+    def test_seedvr2_dit_block_fusions_and_convrot_guardrail(self):
+        torch.manual_seed(29)
+        dev = torch.device("cuda")
+
+        # 1. Kernel parity: gelu_quant_int8(approximate="tanh"), swiglu_bf16, swiglu_quant_int8,
+        #    seedvr2_res_rms_adaln, rms_norm_rope_interleaved_partial
+        x_g = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) * 0.5
+        qi_t, qs_t, qb_t = fused_ops.gelu_quant_int8(x_g, return_bf16=True, approximate="tanh")
+        ref_gt = F.gelu(x_g.float(), approximate="tanh").to(torch.bfloat16)
+        self.assertGreater(F.cosine_similarity(ref_gt.float().flatten(), qb_t.float().flatten(), dim=0).item(), 0.99999)
+        self.assertGreater(F.cosine_similarity(ref_gt.float().flatten(), _ref_dequant(qi_t, qs_t, 128).float().flatten(), dim=0).item(), 0.999)
+
+        gate_s = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) * 0.5
+        up_s = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) * 0.5
+        ref_sw = (F.silu(gate_s.float()) * up_s.float()).to(torch.bfloat16)
+        got_sw = fused_ops.swiglu_bf16(gate_s, up_s, inplace=False)
+        self.assertTrue(torch.allclose(ref_sw, got_sw, atol=2e-2, rtol=1e-2))
+        sq_i, sq_s, sq_b = fused_ops.swiglu_quant_int8(gate_s, up_s, return_bf16=True, M_pad=160)
+        self.assertTrue(torch.allclose(ref_sw, sq_b, atol=2e-2, rtol=1e-2))
+        self.assertGreater(F.cosine_similarity(ref_sw.float().flatten(), _ref_dequant(sq_i, sq_s, 128).float().flatten(), dim=0).item(), 0.999)
+
+        x_r = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) * 0.3
+        y_r = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) * 0.3
+        g_r = torch.randn((512,), device=dev, dtype=torch.bfloat16) * 0.5
+        sc_r = torch.randn((512,), device=dev, dtype=torch.bfloat16) * 0.5 + 1.0
+        sh_r = torch.randn((512,), device=dev, dtype=torch.bfloat16) * 0.1
+        ref_xn = torch.addcmul(x_r, y_r, g_r)
+        ref_rm = (F.rms_norm(ref_xn.float(), (512,), eps=1e-6) * sc_r.float() + sh_r.float()).to(torch.bfloat16)
+        x_in_ip = x_r.clone()
+        got_xn, got_rm = fused_ops.seedvr2_res_rms_adaln(x_in_ip, y_r, g_r, sc_r, sh_r, eps=1e-6, inplace_x=True)
+        self.assertEqual(got_xn.data_ptr(), x_in_ip.data_ptr())
+        self.assertTrue(torch.allclose(ref_xn, got_xn, atol=2e-2, rtol=1e-2))
+        self.assertTrue(torch.allclose(ref_rm, got_rm, atol=3e-2, rtol=1e-2))
+
+        from comfy.ldm.seedvr import model as sv_model
+        L, H, D = 64, 4, 128
+        q_i = torch.randn((L, H, D), device=dev, dtype=torch.bfloat16) * 0.3
+        k_i = torch.randn((L, H, D), device=dev, dtype=torch.bfloat16) * 0.3
+        qw_i = torch.rand((D,), device=dev, dtype=torch.bfloat16) + 0.5
+        kw_i = torch.rand((D,), device=dev, dtype=torch.bfloat16) + 0.5
+        for rot_pairs in (30, 63, 0):  # 7B partial (60), 3B partial (126), txt (None)
+            freqs = None
+            if rot_pairs > 0:
+                ang = torch.randn((L, rot_pairs), device=dev, dtype=torch.float32)
+                freqs = torch.stack([torch.cos(ang), -torch.sin(ang), torch.sin(ang), torch.cos(ang)], dim=-1).reshape(L, rot_pairs, 2, 2)
+            ref_qn = F.rms_norm(q_i.float(), (D,), weight=qw_i.float(), eps=1e-6).to(torch.bfloat16)
+            ref_kn = F.rms_norm(k_i.float(), (D,), weight=kw_i.float(), eps=1e-6).to(torch.bfloat16)
+            if freqs is not None:
+                ref_qn = sv_model._apply_rope1_partial(ref_qn, freqs)
+                ref_kn = sv_model._apply_rope1_partial(ref_kn, freqs)
+            got_qn, got_kn = fused_ops.rms_norm_rope_interleaved_partial(q_i.clone(), k_i.clone(), freqs, qw_i, kw_i, eps=1e-6, inplace=True)
+            self.assertGreater(F.cosine_similarity(ref_qn.float().flatten(), got_qn.float().flatten(), dim=0).item(), 0.9999)
+            self.assertGreater(F.cosine_similarity(ref_kn.float().flatten(), got_kn.float().flatten(), dim=0).item(), 0.9999)
+
+        # 2. Full NaMMSRTransformerBlock parity (7B normal/rope3d & 3B swiglu/mmrope3d, stock & AutoRoundLinear)
+        self.assertTrue(fused_ops.install_seedvr2_dit_hooks())
+
+        def _convert_block_to_ar(blk):
+            for name, mod in list(blk.named_modules()):
+                if isinstance(mod, torch.nn.Linear):
+                    w_f = mod.weight.detach().float()
+                    sc = w_f.abs().amax(dim=1).clamp(min=1e-8) / 127.0
+                    qi = torch.clamp(torch.round(w_f / sc[:, None]), -127, 127).to(torch.int8)
+                    ql = w8_mod.HipW8A8Linear(mod.in_features, mod.out_features, bias=(mod.bias is not None)).to(dev)
+                    ql.weight.copy_(qi)
+                    ql.weight_scale.copy_(sc)
+                    if mod.bias is not None:
+                        ql.bias.copy_(mod.bias.detach().to(torch.bfloat16))
+                    ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+                    _attach_test_lora_dora(ar, dev, with_dora=False)
+                    parent_n, attr_n = name.rsplit(".", 1)
+                    setattr(blk.get_submodule(parent_n), attr_n, ar)
+
+        for cfg_name, mlp_type, rope_type, ver7b, shared_w, is_last, use_ar in [
+            ("7B-stock", "normal", "rope3d", True, False, False, False),
+            ("7B-AR", "normal", "rope3d", True, False, False, True),
+            ("3B-stock", "swiglu", "mmrope3d", False, True, False, False),
+            ("3B-last-AR", "swiglu", "mmrope3d", False, True, True, True),
+        ]:
+            blk = sv_model.NaMMSRTransformerBlock(
+                vid_dim=256, txt_dim=256, emb_dim=1536, heads=4, head_dim=64,
+                expand_ratio=2, norm=comfy.ops.disable_weight_init.RMSNorm, norm_eps=1e-6,
+                ada=sv_model.AdaSingle, qk_bias=False, qk_norm=comfy.ops.disable_weight_init.RMSNorm,
+                mlp_type=mlp_type, shared_weights=shared_w, rope_type=rope_type, rope_dim=64,
+                is_last_layer=is_last, window=(1, 2, 2), window_method="720pwin_by_size_bysize",
+                version=ver7b, device=dev, dtype=torch.bfloat16, operations=comfy.ops.disable_weight_init,
+            ).to(device=dev, dtype=torch.bfloat16)
+            for p in blk.parameters():
+                torch.nn.init.normal_(p, mean=0.0, std=0.05)
+            if use_ar:
+                _convert_block_to_ar(blk)
+
+            for B in (1, 2):
+                vid_shape = torch.tensor([[1, 4, 4]] * B, device=dev, dtype=torch.long)
+                txt_shape = torch.tensor([[6]] * B, device=dev, dtype=torch.long)
+                vid_in = torch.randn((B * 16, 256), device=dev, dtype=torch.bfloat16) * 0.2
+                txt_in = torch.randn((B * 6, 256), device=dev, dtype=torch.bfloat16) * 0.2
+                emb = torch.randn((B, 1536), device=dev, dtype=torch.bfloat16) * 0.1
+
+                prev_flag = fused_ops._AUTOROUND_FUSED_OPS
+                fused_ops._AUTOROUND_FUSED_OPS = False
+                try:
+                    rv, rt, _, _ = blk(vid_in.clone(), txt_in.clone(), vid_shape, txt_shape, emb, sv_model.Cache(disable=True))
+                finally:
+                    fused_ops._AUTOROUND_FUSED_OPS = prev_flag
+
+                gv, gt, _, _ = blk(vid_in.clone(), txt_in.clone(), vid_shape, txt_shape, emb, sv_model.Cache(disable=True))
+                self.assertGreater(
+                    F.cosine_similarity(rv.float().flatten(), gv.float().flatten(), dim=0).item(),
+                    0.998,
+                    f"vid mismatch on {cfg_name} B={B}",
+                )
+                self.assertGreater(
+                    F.cosine_similarity(rt.float().flatten(), gt.float().flatten(), dim=0).item(),
+                    0.998,
+                    f"txt mismatch on {cfg_name} B={B}",
+                )
+
+        # 3. loader.py convrot guardrail
+        import json, tempfile
+        from safetensors.torch import save_file
+        loader_mod = importlib.import_module(f"{_PKG_NAME}.loader")
+        tmp_f = tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False)
+        tmp_f.close()
+        try:
+            cq_bytes = torch.tensor(list(json.dumps({"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 256}).encode("utf-8")), dtype=torch.uint8)
+            save_file({"blocks.0.attn.proj_qkv.vid.comfy_quant": cq_bytes}, tmp_f.name)
+            with self.assertRaises(NotImplementedError):
+                loader_mod.load_autoround_base_model(tmp_f.name, "seedvr2_test_convrot.safetensors")
+        finally:
+            if os.path.exists(tmp_f.name):
+                os.remove(tmp_f.name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,11 @@ from comfy.ldm.moss_image.model import (
     residual,
     rope_split_half,
 )
-from ..backends.fused_ops import moss_fused_norm_qkv, moss_fused_res_norm_ffn_up_gate
+from ..backends.fused_ops import (
+    moss_fused_norm_qkv,
+    moss_fused_res_norm_ffn_up_gate,
+    rms_norm_rope_split_half,
+)
 from ..block_patch import install_block_patch
 from .common import align_batch, apply_nag_blend, build_nag_spatial_mask, register_nag_hooks
 
@@ -25,6 +29,22 @@ def is_moss_model(dm) -> bool:
         and hasattr(b0, "q_norm")
         and hasattr(b0, "k_norm")
     )
+
+
+def _moss_qk_rope_bhsd(blk, q, k, v, pe, B: int, seq_len: int, heads: int):
+    q_v = q.view(B, seq_len, heads, -1)
+    k_v = k.view(B, seq_len, heads, -1)
+    v_v = v.view(B, seq_len, heads, -1)
+    q_scale, _, q_stream = comfy.ops.cast_bias_weight(blk.q_norm, q_v, offloadable=True)
+    k_scale, _, k_stream = comfy.ops.cast_bias_weight(blk.k_norm, k_v, offloadable=True)
+    try:
+        return rms_norm_rope_split_half(
+            q_v, k_v, pe, q_scale, k_scale,
+            eps=blk.q_norm.eps, output_bhsd=True, v=v_v,
+        )
+    finally:
+        comfy.ops.uncast_bias_weight(blk.q_norm, q_scale, None, q_stream)
+        comfy.ops.uncast_bias_weight(blk.k_norm, k_scale, None, k_stream)
 
 
 def _normalize_context_bias(bias: torch.Tensor | None, neg_len: int, device, dtype) -> torch.Tensor | None:
@@ -234,28 +254,48 @@ def apply_moss_nag(
                         q, k, v = blk.proj["q"](y), blk.proj["k"](y), blk.proj["v"](y)
                     del y
 
-                q_v = q.view(B, x.shape[1], heads, -1)
-                k_v = k.view(B, x.shape[1], heads, -1)
-                q_roped = rope_split_half(blk.q_norm(q_v), pe).flatten(2)
-                k_roped = rope_split_half(blk.k_norm(k_v), pe).flatten(2)
-                del q, k, q_v, k_v
-
-                if ref_kv is not None:
-                    k_pos = torch.cat((k_roped, ref_kv[:, 0]), dim=1)
-                    v_pos = torch.cat((v, ref_kv[:, 1]), dim=1)
-                else:
-                    k_pos, v_pos = k_roped, v
-
-                z_pos = optimized_attention(
-                    AttentionTensorContainer(q_roped),
-                    AttentionTensorContainer(k_pos),
-                    AttentionTensorContainer(v_pos),
-                    heads,
-                    mask=mask,
-                    transformer_options=transformer_options,
-                    preferred_attention=blk.comfy_attention,
+                use_bhsd = (
+                    ref_kv is None
+                    and x.is_cuda
+                    and not comfy.model_management.in_training
+                    and blk.q_norm.eps == blk.k_norm.eps
                 )
-                del k_pos, v_pos
+                if use_bhsd:
+                    q_pos, k_pos_bhsd, v_pos_bhsd = _moss_qk_rope_bhsd(blk, q, k, v, pe, B, x.shape[1], heads)
+                    del q, k, v
+                    z_pos = optimized_attention(
+                        AttentionTensorContainer(q_pos),
+                        AttentionTensorContainer(k_pos_bhsd),
+                        AttentionTensorContainer(v_pos_bhsd),
+                        heads,
+                        mask=mask,
+                        skip_reshape=True,
+                        transformer_options=transformer_options,
+                        preferred_attention=blk.comfy_attention,
+                    )
+                else:
+                    q_v = q.view(B, x.shape[1], heads, -1)
+                    k_v = k.view(B, x.shape[1], heads, -1)
+                    q_roped = rope_split_half(blk.q_norm(q_v), pe).flatten(2)
+                    k_roped = rope_split_half(blk.k_norm(k_v), pe).flatten(2)
+                    del q, k, q_v, k_v
+
+                    if ref_kv is not None:
+                        k_pos = torch.cat((k_roped, ref_kv[:, 0]), dim=1)
+                        v_pos = torch.cat((v, ref_kv[:, 1]), dim=1)
+                    else:
+                        k_pos, v_pos = k_roped, v
+
+                    z_pos = optimized_attention(
+                        AttentionTensorContainer(q_roped),
+                        AttentionTensorContainer(k_pos),
+                        AttentionTensorContainer(v_pos),
+                        heads,
+                        mask=mask,
+                        transformer_options=transformer_options,
+                        preferred_attention=blk.comfy_attention,
+                    )
+                    del k_pos, v_pos
 
                 has_inline_ref = x.shape[1] > (img_len + pos_txt_len)
                 ref_len = (
@@ -270,79 +310,144 @@ def apply_moss_nag(
                     if txt_neg is None:
                         txt_neg = align_batch(entry["txt_neg"], B)
 
-                    y_neg = modulate(txt_neg, blk.norm1, mod, 0, None)
-                    if blk.fused_qkv:
-                        q_neg, k_neg, v_neg = blk.proj["qkv"](y_neg).chunk(3, dim=-1)
+                    qkv_neg = (
+                        moss_fused_norm_qkv(blk, txt_neg, mod)
+                        if not comfy.model_management.in_training
+                        else None
+                    )
+                    if qkv_neg is not None:
+                        q_neg, k_neg, v_neg = qkv_neg
                     else:
-                        q_neg, k_neg, v_neg = blk.proj["q"](y_neg), blk.proj["k"](y_neg), blk.proj["v"](y_neg)
-                    del y_neg
+                        y_neg = modulate(txt_neg, blk.norm1, mod, 0, None)
+                        if blk.fused_qkv:
+                            q_neg, k_neg, v_neg = blk.proj["qkv"](y_neg).chunk(3, dim=-1)
+                        else:
+                            q_neg, k_neg, v_neg = blk.proj["q"](y_neg), blk.proj["k"](y_neg), blk.proj["v"](y_neg)
+                        del y_neg
 
                     neg_len = k_neg.shape[1]
                     neg_bias = entry["neg_bias"]
-                    k_neg = rope_split_half(
-                        blk.k_norm(k_neg.view(B, neg_len, heads, -1)),
-                        entry["pe_neg"],
-                    ).flatten(2)
+                    if use_bhsd:
+                        q_neg_bhsd, k_neg_bhsd, v_neg_bhsd = _moss_qk_rope_bhsd(
+                            blk, q_neg, k_neg, v_neg, entry["pe_neg"], B, neg_len, heads
+                        )
+                        del q_neg, k_neg, v_neg
+                        if not is_last_layer:
+                            neg_txt_mask = align_batch(neg_bias, B)[:, None, None] if neg_bias is not None else None
+                            z_neg_txt = optimized_attention(
+                                AttentionTensorContainer(q_neg_bhsd),
+                                AttentionTensorContainer(k_neg_bhsd),
+                                AttentionTensorContainer(v_neg_bhsd),
+                                heads,
+                                mask=neg_txt_mask,
+                                skip_reshape=True,
+                                transformer_options=transformer_options,
+                                preferred_attention=blk.comfy_attention,
+                            )
+                            del q_neg_bhsd
+                            txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
+                            del z_neg_txt
+                            y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
+                            y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
+                            txt_neg = comfy.ops.linear_input_act(
+                                blk.proj["ffn_down"],
+                                y_neg_ffn,
+                                "situ",
+                                residual=txt_neg,
+                                residual_scale=mod[5],
+                                _residual_inplace=True,
+                            )
+                            del y_neg_ffn
+                            state["cur_txt_negs"][idx_e] = txt_neg
+                        else:
+                            del q_neg_bhsd
+                        del txt_neg
 
-                    if not is_last_layer:
-                        q_neg = rope_split_half(
-                            blk.q_norm(q_neg.view(B, neg_len, heads, -1)),
+                        if has_inline_ref:
+                            ref_start = img_len + pos_txt_len
+                            k_neg_full = torch.cat((k_pos_bhsd[:, :, :img_len], k_neg_bhsd, k_pos_bhsd[:, :, ref_start:]), dim=2)
+                            v_neg_full = torch.cat((v_pos_bhsd[:, :, :img_len], v_neg_bhsd, v_pos_bhsd[:, :, ref_start:]), dim=2)
+                        else:
+                            k_neg_full = torch.cat((k_pos_bhsd[:, :, :img_len], k_neg_bhsd), dim=2)
+                            v_neg_full = torch.cat((v_pos_bhsd[:, :, :img_len], v_neg_bhsd), dim=2)
+                        del k_neg_bhsd, v_neg_bhsd
+                    else:
+                        k_neg = rope_split_half(
+                            blk.k_norm(k_neg.view(B, neg_len, heads, -1)),
                             entry["pe_neg"],
                         ).flatten(2)
-                        neg_txt_mask = align_batch(neg_bias, B)[:, None, None] if neg_bias is not None else None
-                        z_neg_txt = optimized_attention(
-                            AttentionTensorContainer(q_neg),
-                            AttentionTensorContainer(k_neg),
-                            AttentionTensorContainer(v_neg),
-                            heads,
-                            mask=neg_txt_mask,
-                            transformer_options=transformer_options,
-                            preferred_attention=blk.comfy_attention,
-                        )
-                        del q_neg
-                        txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
-                        del z_neg_txt
-                        y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
-                        y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
-                        txt_neg = residual(
-                            txt_neg,
-                            comfy.ops.linear_input_act(blk.proj["ffn_down"], y_neg_ffn, "situ"),
-                            mod,
-                            5,
-                            None,
-                        )
-                        del y_neg_ffn
-                        state["cur_txt_negs"][idx_e] = txt_neg
-                    else:
-                        del q_neg
-                    del txt_neg
 
-                    # Replace positive text tokens with negative ones (preserving active image + any ref tokens)
-                    if ref_kv is not None:
-                        k_neg_full = torch.cat((k_roped[:, :img_len], k_neg, ref_kv[:, 0]), dim=1)
-                        v_neg_full = torch.cat((v[:, :img_len], v_neg, ref_kv[:, 1]), dim=1)
-                    elif has_inline_ref:
-                        ref_start = img_len + pos_txt_len
-                        k_neg_full = torch.cat((k_roped[:, :img_len], k_neg, k_roped[:, ref_start:]), dim=1)
-                        v_neg_full = torch.cat((v[:, :img_len], v_neg, v[:, ref_start:]), dim=1)
-                    else:
-                        k_neg_full = torch.cat((k_roped[:, :img_len], k_neg), dim=1)
-                        v_neg_full = torch.cat((v[:, :img_len], v_neg), dim=1)
-                    del k_neg, v_neg
+                        if not is_last_layer:
+                            q_neg = rope_split_half(
+                                blk.q_norm(q_neg.view(B, neg_len, heads, -1)),
+                                entry["pe_neg"],
+                            ).flatten(2)
+                            neg_txt_mask = align_batch(neg_bias, B)[:, None, None] if neg_bias is not None else None
+                            z_neg_txt = optimized_attention(
+                                AttentionTensorContainer(q_neg),
+                                AttentionTensorContainer(k_neg),
+                                AttentionTensorContainer(v_neg),
+                                heads,
+                                mask=neg_txt_mask,
+                                transformer_options=transformer_options,
+                                preferred_attention=blk.comfy_attention,
+                            )
+                            del q_neg
+                            txt_neg = residual(txt_neg, blk.proj["o"](z_neg_txt), mod, 2, None)
+                            del z_neg_txt
+                            y_neg_ffn = modulate(txt_neg, blk.norm2, mod, 3, None)
+                            y_neg_ffn = blk.proj["ffn_up_gate"](y_neg_ffn)
+                            if not comfy.model_management.in_training:
+                                txt_neg = comfy.ops.linear_input_act(
+                                    blk.proj["ffn_down"],
+                                    y_neg_ffn,
+                                    "situ",
+                                    residual=txt_neg,
+                                    residual_scale=mod[5],
+                                    _residual_inplace=True,
+                                )
+                            else:
+                                txt_neg = residual(
+                                    txt_neg,
+                                    comfy.ops.linear_input_act(blk.proj["ffn_down"], y_neg_ffn, "situ"),
+                                    mod,
+                                    5,
+                                    None,
+                                )
+                            del y_neg_ffn
+                            state["cur_txt_negs"][idx_e] = txt_neg
+                        else:
+                            del q_neg
+                        del txt_neg
+
+                        # Replace positive text tokens with negative ones (preserving active image + any ref tokens)
+                        if ref_kv is not None:
+                            k_neg_full = torch.cat((k_roped[:, :img_len], k_neg, ref_kv[:, 0]), dim=1)
+                            v_neg_full = torch.cat((v[:, :img_len], v_neg, ref_kv[:, 1]), dim=1)
+                        elif has_inline_ref:
+                            ref_start = img_len + pos_txt_len
+                            k_neg_full = torch.cat((k_roped[:, :img_len], k_neg, k_roped[:, ref_start:]), dim=1)
+                            v_neg_full = torch.cat((v[:, :img_len], v_neg, v[:, ref_start:]), dim=1)
+                        else:
+                            k_neg_full = torch.cat((k_roped[:, :img_len], k_neg), dim=1)
+                            v_neg_full = torch.cat((v[:, :img_len], v_neg), dim=1)
+                        del k_neg, v_neg
 
                     s_mask = entry["spatial_mask"]
                     if s_mask is None:
                         neg_img_mask = _build_neg_img_mask(
                             mask, neg_bias, img_len, pos_txt_len, neg_len, ref_len, B, x.device, x.dtype
                         )
+                        q_img = q_pos[:, :, :img_len].contiguous() if use_bhsd else q_roped[:, :img_len]
                         z_neg_img = optimized_attention(
-                            AttentionTensorContainer(q_roped[:, :img_len]),
+                            AttentionTensorContainer(q_img),
                             AttentionTensorContainer(k_neg_full),
                             AttentionTensorContainer(v_neg_full),
                             heads,
                             mask=neg_img_mask,
                             transformer_options=transformer_options,
                             preferred_attention=blk.comfy_attention,
+                            **({"skip_reshape": True} if use_bhsd else {}),
                         )
                         z_pos[:, :img_len] = apply_nag_blend(
                             z_pos[:, :img_len],
@@ -352,12 +457,16 @@ def apply_moss_nag(
                             nag_alpha,
                             cfg_zero_star=cfg_zero_star,
                         )
-                        del z_neg_img, neg_img_mask
+                        del q_img, z_neg_img, neg_img_mask
                     else:
                         s_cur = s_mask.index_select(1, active_img_idx) if active_img_idx is not None else s_mask
                         q_nonzero = (s_cur.amax(dim=(0, 2)) > 0).nonzero(as_tuple=False).squeeze(-1)
                         if q_nonzero.numel() > 0:
-                            q_sparse = q_roped[:, :img_len].index_select(1, q_nonzero)
+                            q_sparse = (
+                                q_pos[:, :, :img_len].index_select(2, q_nonzero)
+                                if use_bhsd
+                                else q_roped[:, :img_len].index_select(1, q_nonzero)
+                            )
                             neg_img_mask = _build_neg_img_mask(
                                 mask,
                                 neg_bias,
@@ -378,6 +487,7 @@ def apply_moss_nag(
                                 mask=neg_img_mask,
                                 transformer_options=transformer_options,
                                 preferred_attention=blk.comfy_attention,
+                                **({"skip_reshape": True} if use_bhsd else {}),
                             )
                             z_pos_sparse = z_pos[:, :img_len].index_select(1, q_nonzero)
                             s_sparse = align_batch(s_cur.index_select(1, q_nonzero), B)
@@ -394,7 +504,10 @@ def apply_moss_nag(
                             del q_sparse, neg_img_mask, z_neg_sparse, z_pos_sparse, s_sparse, blended
                     del k_neg_full, v_neg_full
 
-                del q_roped, k_roped, v
+                if use_bhsd:
+                    del q_pos, k_pos_bhsd, v_pos_bhsd
+                else:
+                    del q_roped, k_roped, v
 
                 proj_o_out = blk.proj["o"](z_pos)
                 del z_pos
@@ -411,6 +524,15 @@ def apply_moss_nag(
                     del proj_o_out
                     y = modulate(x, blk.norm2, mod, 3, ref)
                     y = blk.proj["ffn_up_gate"](y)
+                if ref is None and not comfy.model_management.in_training:
+                    return comfy.ops.linear_input_act(
+                        blk.proj["ffn_down"],
+                        y,
+                        "situ",
+                        residual=x,
+                        residual_scale=mod[5],
+                        _residual_inplace=True,
+                    )
                 return residual(x, comfy.ops.linear_input_act(blk.proj["ffn_down"], y, "situ"), mod, 5, ref)
 
             return _patched_block

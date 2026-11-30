@@ -33,6 +33,12 @@ from .samplers import (
 )
 register_dmd2_samplers()
 
+try:
+    from .backends.fused_ops import install_seedvr2_dit_hooks
+    install_seedvr2_dit_hooks()
+except Exception:
+    pass
+
 class AutoRoundDiTLoader:
     DESCRIPTION = "Loads AutoRound/GPTQ W4A16 or W8A8 diffusion transformer checkpoints with Triton/HIP kernels and LoRA/DoRA patching."
 

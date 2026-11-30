@@ -1,4 +1,5 @@
 import gc
+import json
 import torch
 import comfy.model_detection
 import comfy.utils
@@ -21,7 +22,7 @@ def build_shape_proxy(sd: dict, bits: int = 4) -> dict:
             )
         elif k.endswith(".weight") and v.dtype == torch.int8:
             proxy[k] = torch.empty(v.shape, device="meta", dtype=torch.bfloat16)
-        elif not k.endswith((".qzeros", ".scales", ".weight_scale", ".g_idx")):
+        elif not k.endswith((".qzeros", ".scales", ".weight_scale", ".g_idx", ".comfy_quant")):
             proxy[k] = v
     return proxy
 
@@ -37,6 +38,21 @@ def load_autoround_base_model(model_path: str, model_name: str):
             break
 
     sd = {k.replace(".orig_layer.", "."): v for k, v in sd.items()}
+
+    for k, v in sd.items():
+        if k.endswith(".comfy_quant"):
+            try:
+                qcfg = json.loads(bytes(v.tolist()).decode("utf-8"))
+            except Exception:
+                qcfg = {}
+            if qcfg.get("convrot", False):
+                gs = qcfg.get("convrot_groupsize", 256)
+                raise NotImplementedError(
+                    f"[AutoRoundDiTLoader] {model_name} uses ComfyUI's online Hadamard rotation "
+                    f"(convrot=True, convrot_groupsize={gs} on {k}). Please load this checkpoint "
+                    "with ComfyUI's built-in Diffusion Model / UNET loader; AutoRoundDiTLoader's "
+                    "fused DiT kernels are applied automatically on SeedVR2."
+                )
 
     proxy_sd = build_shape_proxy(sd, bits=4)
     model_config = comfy.model_detection.model_config_from_unet(proxy_sd, "")
@@ -149,6 +165,8 @@ def load_autoround_base_model(model_path: str, model_name: str):
             val = v.reshape(-1).to(torch.float32) if target_leaf == "weight_scale" else v
             remapped_sd[f"{prefix}.qlinear.{target_leaf}"] = val
         elif sep and prefix in w4_layers and leaf == "g_idx":
+            continue
+        elif leaf == "comfy_quant":
             continue
         else:
             remapped_sd[k] = v

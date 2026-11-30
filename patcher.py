@@ -4,6 +4,7 @@ import comfy.model_management
 import comfy.model_patcher
 import comfy.ops
 import comfy.utils
+from .backends.w8a8_hip import _apply_residual_torch, can_use_int8_lora_down, int8_lora_down
 from .quirks import QKV_SPECS
 
 _QKV_BRANCH_MAP = {f".{fused}.weight": branches for fused, branches in QKV_SPECS}
@@ -188,6 +189,13 @@ class AutoRoundLinear(torch.nn.Module):
     def needs_bf16_input(self) -> bool:
         return (self._merged_lora is not None) or bool(self.lokr_patches)
 
+    def needs_prequant_bf16(self, M: int, is_cuda: bool = True) -> bool:
+        if self.lokr_patches:
+            return True
+        if self._merged_lora is not None:
+            return not can_use_int8_lora_down(M, self._merged_lora[0].shape[1], is_cuda)
+        return False
+
     def can_use_prequant(self, M: int, is_cuda: bool = True) -> bool:
         fn = getattr(self.qlinear, "can_use_prequant", None)
         return bool(fn(M, is_cuda)) if fn is not None else False
@@ -196,51 +204,102 @@ class AutoRoundLinear(torch.nn.Module):
         fn = getattr(self.qlinear, "get_m_pad", None)
         return fn(M) if fn is not None else None
 
-    def _apply_runtime_adapters(self, out: torch.Tensor, x_2d: torch.Tensor | None) -> torch.Tensor:
-        if x_2d is not None and self.needs_bf16_input() and out.numel() > 0:
-            x_bf = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
+    def _apply_runtime_adapters(
+        self,
+        out: torch.Tensor,
+        x_2d: torch.Tensor | None,
+        x_int8: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (x_2d is not None or (x_int8 is not None and x_sc is not None)) and self.needs_bf16_input() and out.numel() > 0:
+            x_bf = None if x_2d is None else (x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16))
+            dev = out.device
             can_inplace_out = out.is_contiguous()
             out_2d = out.reshape(-1, self.out_features)
 
             if self._merged_lora is not None:
                 down_t, up_t = self._merged_lora
-                if down_t.device != x_bf.device:
-                    down_t = down_t.to(x_bf.device)
-                    up_t = up_t.to(x_bf.device)
-                h = x_bf @ down_t
-                if can_inplace_out and out_2d.dtype == torch.bfloat16 and up_t.dtype == torch.bfloat16:
-                    out_2d.addmm_(h, up_t)
+                if down_t.device != dev:
+                    down_t = down_t.to(dev)
+                    up_t = up_t.to(dev)
+                M = x_sc.shape[0] if x_sc is not None else x_bf.shape[0]
+                R = down_t.shape[1]
+                if x_int8 is not None and x_sc is not None and (x_bf is None or (can_use_int8_lora_down(M, R, x_int8.is_cuda) and M >= 2048 and R <= 32)):
+                    h = int8_lora_down(x_int8, x_sc, down_t)
+                elif x_bf is not None:
+                    h = x_bf @ down_t
                 else:
-                    d_lora = h @ up_t
-                    if can_inplace_out:
-                        out_2d.add_(d_lora.to(out_2d.dtype) if d_lora.dtype != out_2d.dtype else d_lora)
+                    h = None
+                if h is not None:
+                    if can_inplace_out and out_2d.dtype == torch.bfloat16 and up_t.dtype == torch.bfloat16:
+                        out_2d.addmm_(h, up_t)
                     else:
-                        out = out + d_lora.to(out.dtype).reshape_as(out)
+                        d_lora = h @ up_t
+                        if can_inplace_out:
+                            out_2d.add_(d_lora.to(out_2d.dtype) if d_lora.dtype != out_2d.dtype else d_lora)
+                        else:
+                            out = out + d_lora.to(out.dtype).reshape_as(out)
+                            can_inplace_out = out.is_contiguous()
+                            out_2d = out.reshape(-1, self.out_features)
+
+            if x_bf is not None:
+                for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
+                    if w1.device != x_bf.device:
+                        w1 = w1.to(x_bf.device)
+                        w2 = w2.to(x_bf.device) if w2 is not None else None
+                        w2_a = w2_a.to(x_bf.device) if w2_a is not None else None
+                        w2_b = w2_b.to(x_bf.device) if w2_b is not None else None
+                    _, q1 = w1.shape
+                    q2 = self.in_features // q1
+                    x_3d = x_bf.reshape(x_bf.shape[0], q1, q2)
+                    if w2 is not None:
+                        h = x_3d @ w2.t()
+                    else:
+                        h = (x_3d @ w2_b.t()) @ w2_a.t()
+                    d_lokr = torch.einsum("rq,mqp->mrp", w1, h).reshape(x_bf.shape[0], self.out_features) * scale
+                    if can_inplace_out:
+                        out_2d.add_(d_lokr.to(out_2d.dtype) if d_lokr.dtype != out_2d.dtype else d_lokr)
+                    else:
+                        out = out + d_lokr.to(out.dtype).reshape_as(out)
                         can_inplace_out = out.is_contiguous()
                         out_2d = out.reshape(-1, self.out_features)
 
-            for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
-                if w1.device != x_bf.device:
-                    w1 = w1.to(x_bf.device)
-                    w2 = w2.to(x_bf.device) if w2 is not None else None
-                    w2_a = w2_a.to(x_bf.device) if w2_a is not None else None
-                    w2_b = w2_b.to(x_bf.device) if w2_b is not None else None
-                _, q1 = w1.shape
-                q2 = self.in_features // q1
-                x_3d = x_bf.reshape(x_bf.shape[0], q1, q2)
-                if w2 is not None:
-                    h = x_3d @ w2.t()
-                else:
-                    h = (x_3d @ w2_b.t()) @ w2_a.t()
-                d_lokr = torch.einsum("rq,mqp->mrp", w1, h).reshape(x_bf.shape[0], self.out_features) * scale
-                if can_inplace_out:
-                    out_2d.add_(d_lokr.to(out_2d.dtype) if d_lokr.dtype != out_2d.dtype else d_lokr)
-                else:
-                    out = out + d_lokr.to(out.dtype).reshape_as(out)
-                    can_inplace_out = out.is_contiguous()
-                    out_2d = out.reshape(-1, self.out_features)
-
         return self._apply_dora_post(out)
+
+    def _prepare_epilogue_args(
+        self,
+        x_2d: torch.Tensor | None,
+        dev: torch.device,
+        x_int8: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None] | None:
+        if self._merged_lora is not None:
+            down_t, up_t = self._merged_lora
+            if down_t.device != dev:
+                down_t = down_t.to(dev, non_blocking=True)
+                up_t = up_t.to(dev, non_blocking=True)
+            if not up_t.is_contiguous():
+                up_t = up_t.contiguous()
+            M = x_sc.shape[0] if x_sc is not None else (x_2d.shape[0] if x_2d is not None else 0)
+            R = down_t.shape[1]
+            if x_int8 is not None and x_sc is not None and (x_2d is None or (can_use_int8_lora_down(M, R, x_int8.is_cuda) and M >= 2048 and R <= 32)):
+                lora_h = int8_lora_down(x_int8, x_sc, down_t)
+            elif x_2d is not None:
+                x_bf = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
+                lora_h = (x_bf @ down_t).contiguous()
+            else:
+                return None
+        else:
+            lora_h = up_t = None
+
+        dora_sc = self._dora_scale
+        if dora_sc is not None:
+            if dora_sc.device != dev:
+                dora_sc = dora_sc.to(dev, non_blocking=True)
+            dora_sc = dora_sc.reshape(-1)
+            if not dora_sc.is_contiguous():
+                dora_sc = dora_sc.contiguous()
+        return lora_h, up_t, dora_sc
 
     def forward_prequant(
         self,
@@ -249,14 +308,71 @@ class AutoRoundLinear(torch.nn.Module):
         x_bf16: torch.Tensor | None,
         orig_shape,
         out_dtype: torch.dtype,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
     ) -> torch.Tensor:
-        out = self.qlinear.forward_prequant(x_int8, x_sc, orig_shape, out_dtype)
-        return self._apply_runtime_adapters(out, x_bf16)
+        M = x_sc.shape[0]
+        has_res = residual is not None and residual_scale is not None
+        if (
+            M > 0
+            and not self.lokr_patches
+            and (self._merged_lora is not None or self._dora_scale is not None or has_res)
+            and hasattr(self.qlinear, "can_fuse_epilogue")
+        ):
+            R = self._merged_lora[0].shape[1] if self._merged_lora is not None else 0
+            if self.qlinear.can_fuse_epilogue(M, R, x_int8.is_cuda):
+                ep = self._prepare_epilogue_args(x_bf16, x_int8.device, x_int8=x_int8, x_sc=x_sc)
+                if ep is not None:
+                    lora_h, up_t, dora_sc = ep
+                    out, applied = self.qlinear.forward_prequant_with_epilogue(
+                        x_int8, x_sc, orig_shape, out_dtype,
+                        lora_h=lora_h, lora_up_t=up_t, dora_scale=dora_sc,
+                        residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                    )
+                    if applied:
+                        return out
+                    out = self._apply_runtime_adapters(out, x_bf16, x_int8=x_int8, x_sc=x_sc)
+                    return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.qlinear.forward_prequant(x_int8, x_sc, orig_shape, out_dtype)
+        out = self._apply_runtime_adapters(out, x_bf16, x_int8=x_int8, x_sc=x_sc)
+        return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> torch.Tensor:
+        has_res = residual is not None and residual_scale is not None
+        if (
+            x.numel() > 0
+            and not self.lokr_patches
+            and (self._merged_lora is not None or self._dora_scale is not None or has_res)
+            and hasattr(self.qlinear, "can_fuse_epilogue")
+        ):
+            M = x.numel() // self.in_features
+            R = self._merged_lora[0].shape[1] if self._merged_lora is not None else 0
+            if self.qlinear.can_fuse_epilogue(M, R, x.is_cuda):
+                x_2d = x.reshape(M, self.in_features)
+                ep = self._prepare_epilogue_args(x_2d, x.device)
+                if ep is not None:
+                    lora_h, up_t, dora_sc = ep
+                    out, applied = self.qlinear.forward_with_epilogue(
+                        x, lora_h=lora_h, lora_up_t=up_t, dora_scale=dora_sc,
+                        residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                    )
+                    if applied:
+                        return out
+                    out = self._apply_runtime_adapters(out, x_2d)
+                    return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
+
         out = self.qlinear(x)
         x_2d = x.reshape(-1, self.in_features) if (self.needs_bf16_input() and out.numel() > 0) else None
-        return self._apply_runtime_adapters(out, x_2d)
+        out = self._apply_runtime_adapters(out, x_2d)
+        return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
 
 
 class _CaptureWeight(torch.Tensor):
@@ -284,6 +400,7 @@ if _orig_linear_input_act is not None and not getattr(_orig_linear_input_act, "_
     def _autoround_linear_input_act(
         linear, input, act="none", act_weight=None, act_eps=0.0, residual=None, residual_scale=None, *args, **kwargs
     ):
+        residual_inplace = kwargs.pop("_residual_inplace", False)
         if isinstance(linear, AutoRoundLinear):
             if act == "situ":
                 M = input.numel() // input.shape[-1] if input.numel() > 0 else 0
@@ -299,26 +416,64 @@ if _orig_linear_input_act is not None and not getattr(_orig_linear_input_act, "_
                     )
                     x_int8, x_sc, x_bf16 = situ_quant_int8(
                         x_2d,
-                        return_bf16=linear.needs_bf16_input(),
+                        return_bf16=linear.needs_prequant_bf16(M, input.is_cuda),
                         M_pad=linear.get_m_pad(M),
                     )
-                    out = linear.forward_prequant(x_int8, x_sc, x_bf16, input.shape[:-1], out_dtype)
-                elif (
+                    return linear.forward_prequant(
+                        x_int8, x_sc, x_bf16, input.shape[:-1], out_dtype,
+                        residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                    )
+                if (
                     not linear.needs_bf16_input()
                     and hasattr(linear.qlinear, "forward_situ")
                 ):
                     out = linear._apply_dora_post(linear.qlinear.forward_situ(input))
-                else:
-                    activated = _orig_linear_input_act(_ACT_PROXY, input, act, act_weight, act_eps)
-                    out = linear(activated)
-            elif act in ("none", None):
-                out = linear(input)
-            else:
+                    if residual is not None and residual_scale is not None:
+                        return _apply_residual_torch(out, residual, residual_scale, residual_inplace)
+                    return out
                 activated = _orig_linear_input_act(_ACT_PROXY, input, act, act_weight, act_eps)
-                out = linear(activated)
-            if residual is not None:
-                out = torch.addcmul(residual, out, residual_scale)
-            return out
+                return linear(
+                    activated,
+                    residual=residual,
+                    residual_scale=residual_scale,
+                    residual_inplace=residual_inplace,
+                )
+            if act == "gelu_tanh":
+                M = input.numel() // input.shape[-1] if input.numel() > 0 else 0
+                if M > 0 and linear.can_use_prequant(M, input.is_cuda):
+                    from .backends.fused_ops import gelu_quant_int8
+                    x_2d = input.reshape(M, input.shape[-1])
+                    if not x_2d.is_contiguous():
+                        x_2d = x_2d.contiguous()
+                    out_dtype = (
+                        input.dtype
+                        if input.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                        else torch.bfloat16
+                    )
+                    x_int8, x_sc, x_bf16 = gelu_quant_int8(
+                        x_2d,
+                        return_bf16=linear.needs_prequant_bf16(M, input.is_cuda),
+                        M_pad=linear.get_m_pad(M),
+                        approximate="tanh",
+                    )
+                    return linear.forward_prequant(
+                        x_int8, x_sc, x_bf16, input.shape[:-1], out_dtype,
+                        residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                    )
+            if act in ("none", None):
+                return linear(
+                    input,
+                    residual=residual,
+                    residual_scale=residual_scale,
+                    residual_inplace=residual_inplace,
+                )
+            activated = _orig_linear_input_act(_ACT_PROXY, input, act, act_weight, act_eps)
+            return linear(
+                activated,
+                residual=residual,
+                residual_scale=residual_scale,
+                residual_inplace=residual_inplace,
+            )
         return _orig_linear_input_act(linear, input, act, act_weight, act_eps, residual, residual_scale, *args, **kwargs)
 
     _autoround_linear_input_act._autoround_patched = True

@@ -1,10 +1,231 @@
+import inspect
 import os
 import torch
 import triton
 import triton.language as tl
 
+_AUTOTUNE_KW = (
+    {"cache_results": True}
+    if (
+        os.environ.get("AUTOROUND_AUTOTUNE_CACHE", "1").strip().lower()
+        not in ("0", "false", "no", "off")
+        and "cache_results" in inspect.signature(triton.autotune).parameters
+    )
+    else {}
+)
+
 _UNSUPPORTED_INT_MM_SHAPES: set[tuple[int, int, int]] = set()
 _USE_TRITON_W8A8 = os.environ.get("AUTOROUND_W8A8_TRITON", "1") != "0"
+_FUSED_LORA_EPILOGUE = os.environ.get("AUTOROUND_FUSED_LORA_EPILOGUE", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_INT8_LORA_DOWN = os.environ.get("AUTOROUND_INT8_LORA_DOWN", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+_W8A8_LORA_EPILOGUE_MAX_RANK = 128
+
+
+def _select_block_r(R: int) -> int:
+    return 16
+
+
+def _select_down_block_r(R: int) -> int:
+    if R <= 16:
+        return 16
+    if R <= 32:
+        return 32
+    return 64
+
+
+def _build_int8_lora_down_configs():
+    configs = []
+    for bm in (16, 32, 64, 128):
+        for bk in (64, 128, 256):
+            for nw in (2, 4, 8):
+                if bm == 16 and nw == 8:
+                    continue
+                for ns in (1, 2):
+                    if ns > 1 and bm * bk > 16384:
+                        continue
+                    configs.append(
+                        triton.Config({"BLOCK_M": bm, "BLOCK_K": bk}, num_warps=nw, num_stages=ns)
+                    )
+    return configs
+
+
+def _prune_int8_lora_down_configs(configs, named_args, **kwargs):
+    values = {**named_args, **kwargs}
+    m = values.get("M", values.get("M_BUCKET", 64))
+    k = values.get("K", 1024)
+    m_cap = max(32, m * 2)
+    pruned = [
+        c for c in configs
+        if c.kwargs["BLOCK_M"] <= m_cap and c.kwargs["BLOCK_K"] <= k
+    ]
+    return pruned or configs
+
+
+@triton.autotune(
+    configs=_build_int8_lora_down_configs(),
+    key=["M_BUCKET", "K", "R_BUCKET", "BLOCK_R", "EVEN_K"],
+    prune_configs_by={"early_config_prune": _prune_int8_lora_down_configs},
+    **_AUTOTUNE_KW,
+)
+@triton.jit
+def _int8_lora_down_kernel(
+    x_int8_ptr, x_sc_ptr, down_t_ptr, out_ptr,
+    M, K, R, M_BUCKET, R_BUCKET,
+    stride_xm, stride_dk, stride_om,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_R: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_r = tl.program_id(1)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    m_mask = offs_m < M
+    r_mask = offs_r < R
+
+    a_ptrs = x_int8_ptr + offs_m[:, None] * stride_xm + offs_k[None, :]
+    b_ptrs = down_t_ptr + offs_k[:, None] * stride_dk + offs_r[None, :]
+
+    acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        if EVEN_K:
+            a = tl.load(a_ptrs, mask=m_mask[:, None], other=0)
+            b = tl.load(b_ptrs, mask=r_mask[None, :], other=0.0)
+        else:
+            k_mask = (k0 + offs_k) < K
+            a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None] & r_mask[None, :], other=0.0)
+        acc = tl.dot(a.to(tl.bfloat16), b, acc)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K * stride_dk
+
+    sc = tl.load(x_sc_ptr + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+    out = (acc * sc[:, None]).to(tl.bfloat16)
+    out_ptrs = out_ptr + offs_m[:, None] * stride_om + offs_r[None, :]
+    tl.store(out_ptrs, out, mask=m_mask[:, None] & r_mask[None, :])
+
+
+def can_use_int8_lora_down(M: int, R: int, is_cuda: bool = True) -> bool:
+    return bool(_INT8_LORA_DOWN and is_cuda and M >= 1024 and 0 < R <= 64)
+
+
+def _prepare_residual_gate(
+    residual: torch.Tensor | None,
+    residual_scale,
+    M: int,
+    N: int,
+    dev: torch.device,
+    out_dtype: torch.dtype,
+    residual_inplace: bool,
+):
+    if residual is None or residual_scale is None or residual.numel() != M * N or residual.shape[-1] != N:
+        return None
+    res_2d = residual.reshape(M, N)
+    can_inplace = bool(
+        residual_inplace
+        and res_2d.device == dev
+        and res_2d.dtype == out_dtype
+        and res_2d.is_contiguous()
+        and not residual.requires_grad
+    )
+    if not can_inplace:
+        if res_2d.device != dev:
+            res_2d = res_2d.to(dev, non_blocking=True)
+        if not res_2d.is_contiguous():
+            res_2d = res_2d.contiguous()
+
+    if not isinstance(residual_scale, torch.Tensor) or residual_scale.ndim == 0 or residual_scale.numel() == 1:
+        g_val = float(residual_scale.item()) if isinstance(residual_scale, torch.Tensor) else float(residual_scale)
+        gate_2d = torch.tensor([[g_val]], device=dev, dtype=out_dtype)
+        return res_2d, gate_2d, max(1, M), 0, 0, can_inplace
+
+    g_last = residual_scale.shape[-1]
+    if g_last not in (N, 1):
+        return None
+    res_lead = tuple(residual.shape[:-1])
+    g_lead = list(residual_scale.shape[:-1])
+    if len(g_lead) > len(res_lead):
+        return None
+    if len(g_lead) < len(res_lead):
+        g_lead = [1] * (len(res_lead) - len(g_lead)) + g_lead
+    r_lead = list(res_lead)
+    gate_seq_len = 1
+    while g_lead and g_lead[-1] == 1:
+        g_lead.pop()
+        gate_seq_len *= r_lead.pop()
+    if not g_lead:
+        gate_seq_len = max(1, M)
+    elif g_lead != r_lead:
+        return None
+    else:
+        gate_seq_len = max(1, gate_seq_len)
+
+    gate_2d = residual_scale.reshape(-1, g_last)
+    if gate_2d.device != dev:
+        gate_2d = gate_2d.to(dev, non_blocking=True)
+    if not gate_2d.is_contiguous():
+        gate_2d = gate_2d.contiguous()
+    stride_gm = 0 if gate_2d.shape[0] == 1 else gate_2d.stride(0)
+    stride_gn = 0 if g_last == 1 else gate_2d.stride(1)
+    return res_2d, gate_2d, gate_seq_len, stride_gm, stride_gn, can_inplace
+
+
+def _apply_residual_torch(
+    out: torch.Tensor,
+    residual: torch.Tensor,
+    residual_scale,
+    residual_inplace: bool = False,
+) -> torch.Tensor:
+    out_c = out.to(residual.dtype) if out.dtype != residual.dtype else out
+    scale_c = (
+        residual_scale.to(device=residual.device, dtype=residual.dtype)
+        if isinstance(residual_scale, torch.Tensor)
+        else residual_scale
+    )
+    if residual_inplace and residual.is_contiguous() and not residual.requires_grad:
+        return residual.addcmul_(out_c, scale_c)
+    return torch.addcmul(residual, out_c, scale_c)
+
+
+def int8_lora_down(x_int8: torch.Tensor, x_sc: torch.Tensor, down_t: torch.Tensor) -> torch.Tensor:
+    """Compute bf16((x_int8[:M] * x_sc[:, None]) @ down_t) with x_sc factored outside the K-loop."""
+    M = x_sc.shape[0]
+    K, R = down_t.shape
+    if M == 0 or R == 0:
+        return torch.empty((M, R), device=x_int8.device, dtype=torch.bfloat16)
+
+    if x_int8.stride(1) != 1:
+        x_int8 = x_int8.contiguous()
+    if not x_sc.is_contiguous():
+        x_sc = x_sc.contiguous()
+    if down_t.dtype != torch.bfloat16 or not down_t.is_contiguous():
+        down_t = down_t.to(torch.bfloat16).contiguous()
+
+    out = torch.empty((M, R), device=x_int8.device, dtype=torch.bfloat16)
+    block_r = _select_down_block_r(R)
+    m_bucket = min(8192, triton.next_power_of_2(max(16, M)))
+    r_bucket = min(128, triton.next_power_of_2(max(16, R)))
+    grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]), triton.cdiv(R, block_r))
+    _int8_lora_down_kernel[grid](
+        x_int8, x_sc, down_t, out,
+        M, K, R, m_bucket, r_bucket,
+        x_int8.stride(0), down_t.stride(0), out.stride(0),
+        BLOCK_R=block_r,
+        EVEN_K=(K % 256 == 0),
+    )
+    return out
 
 
 @triton.jit
@@ -236,22 +457,35 @@ def _prune_w8a8_configs(configs, named_args, **kwargs):
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 64,  "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=8, num_stages=1),
     ],
-    key=["M_BUCKET", "N", "K"],
+    key=["M_BUCKET", "N", "K", "HAS_LORA", "BLOCK_R"],
     prune_configs_by={"early_config_prune": _prune_w8a8_configs},
+    restore_value=["out_ptr"],
+    **_AUTOTUNE_KW,
 )
 @triton.jit
 def _w8a8_fused_gemm_kernel(
     x_ptr, w_ptr, x_sc_ptr, w_sc_ptr, bias_ptr, out_ptr,
-    M, N, K, M_BUCKET,
+    h_ptr, up_t_ptr, dora_ptr,
+    res_ptr, gate_ptr,
+    M, N, K, R, M_BUCKET,
+    gate_seq_len,
     stride_xm, stride_xk,
     stride_wn, stride_wk,
     stride_om, stride_on,
+    stride_hm, stride_hr,
+    stride_upr, stride_upn,
+    stride_rm, stride_rn,
+    stride_gm, stride_gn,
     HAS_BIAS: tl.constexpr,
     PER_CHANNEL: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_SIZE_M: tl.constexpr,
+    HAS_LORA: tl.constexpr = False,
+    HAS_DORA: tl.constexpr = False,
+    HAS_RESIDUAL: tl.constexpr = False,
+    BLOCK_R: tl.constexpr = 16,
+    BLOCK_M: tl.constexpr = 64,
+    BLOCK_N: tl.constexpr = 64,
+    BLOCK_K: tl.constexpr = 128,
+    GROUP_SIZE_M: tl.constexpr = 4,
 ):
     pid = tl.program_id(0)
     num_pid_m = tl.cdiv(M, BLOCK_M)
@@ -290,8 +524,43 @@ def _w8a8_fused_gemm_kernel(
         w_sc = tl.load(w_sc_ptr).to(tl.float32)
         out = acc.to(tl.float32) * (x_sc[:, None] * w_sc)
 
+    if HAS_LORA:
+        offs_r = tl.arange(0, BLOCK_R)
+        for r in range(0, R, BLOCK_R):
+            cur_r = r + offs_r
+            r_mask = cur_r < R
+            h_tile = tl.load(
+                h_ptr + offs_m[:, None] * stride_hm + cur_r[None, :] * stride_hr,
+                mask=m_mask[:, None] & r_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            up_tile = tl.load(
+                up_t_ptr + cur_r[:, None] * stride_upr + offs_n[None, :] * stride_upn,
+                mask=r_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            out = tl.dot(h_tile, up_tile, acc=out, out_dtype=tl.float32)
+
+    if HAS_DORA:
+        dora_sc = tl.load(dora_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+        out = out * dora_sc[None, :]
+
     if HAS_BIAS:
         out += tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)[None, :]
+
+    if HAS_RESIDUAL:
+        res_tile = tl.load(
+            res_ptr + offs_m[:, None] * stride_rm + offs_n[None, :] * stride_rn,
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        gate_row = offs_m // gate_seq_len
+        gate_tile = tl.load(
+            gate_ptr + gate_row[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        out = res_tile + out * gate_tile
 
     out_ptrs = out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
     tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
@@ -366,32 +635,99 @@ class HipW8A8Linear(torch.nn.Module):
         K: int,
         M_pad: int,
         out_dtype: torch.dtype,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
     ) -> torch.Tensor | None:
         if not w_sc.is_contiguous():
             w_sc = w_sc.contiguous()
         if bias is not None and not bias.is_contiguous():
             bias = bias.contiguous()
 
+        has_lora = lora_h is not None and lora_up_t is not None
+        has_dora = dora_scale is not None
+        has_residual = residual is not None and residual_scale is not None
         if _USE_TRITON_W8A8:
             try:
-                out = torch.empty((M, N), device=x_int8.device, dtype=out_dtype)
+                res_info = (
+                    _prepare_residual_gate(residual, residual_scale, M, N, x_int8.device, out_dtype, residual_inplace)
+                    if has_residual
+                    else None
+                )
+                fuse_res = res_info is not None
+                if fuse_res:
+                    res_2d, gate_2d, gate_seq_len, sgm, sgn, can_inplace = res_info
+                    out = res_2d if can_inplace else torch.empty((M, N), device=x_int8.device, dtype=out_dtype)
+                    res_arg, gate_arg = res_2d, gate_2d
+                    srm, srn = res_2d.stride(0), res_2d.stride(1)
+                else:
+                    out = torch.empty((M, N), device=x_int8.device, dtype=out_dtype)
+                    res_arg = gate_arg = out
+                    gate_seq_len, srm, srn, sgm, sgn = 1, 0, 0, 0, 0
+
                 m_bucket = _m_bucket(M)
+                if has_lora:
+                    if not lora_h.is_contiguous():
+                        lora_h = lora_h.contiguous()
+                    if not lora_up_t.is_contiguous():
+                        lora_up_t = lora_up_t.contiguous()
+                    R = lora_h.shape[1]
+                    br = block_r if block_r is not None else _select_block_r(R)
+                    h_arg, up_arg = lora_h, lora_up_t
+                    shm, shr = lora_h.stride(0), lora_h.stride(1)
+                    supr, supn = lora_up_t.stride(0), lora_up_t.stride(1)
+                else:
+                    R = 0
+                    br = 16
+                    h_arg = up_arg = out
+                    shm = shr = supr = supn = 0
+
+                if has_dora:
+                    if dora_scale.device != x_int8.device:
+                        dora_scale = dora_scale.to(x_int8.device, non_blocking=True)
+                    dora_arg = dora_scale.reshape(-1)
+                    if not dora_arg.is_contiguous():
+                        dora_arg = dora_arg.contiguous()
+                else:
+                    dora_arg = out
+
                 grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]) * triton.cdiv(N, meta["BLOCK_N"]),)
                 _w8a8_fused_gemm_kernel[grid](
                     x_int8, w, x_sc, w_sc,
                     bias if bias is not None else out, out,
-                    M, N, K, m_bucket,
+                    h_arg, up_arg, dora_arg,
+                    res_arg, gate_arg,
+                    M, N, K, R, m_bucket,
+                    gate_seq_len,
                     x_int8.stride(0), x_int8.stride(1),
                     w.stride(0), w.stride(1),
                     out.stride(0), out.stride(1),
+                    shm, shr, supr, supn,
+                    srm, srn, sgm, sgn,
                     HAS_BIAS=bias is not None,
                     PER_CHANNEL=(w_sc.numel() > 1),
+                    HAS_LORA=has_lora,
+                    HAS_DORA=has_dora,
+                    HAS_RESIDUAL=fuse_res,
+                    BLOCK_R=br,
                 )
+                if has_residual and not fuse_res:
+                    return _apply_residual_torch(
+                        out.reshape(residual.shape), residual, residual_scale, residual_inplace
+                    ).reshape(M, N)
                 return out
             except torch.cuda.OutOfMemoryError:
                 raise
             except RuntimeError:
-                pass
+                if has_lora or has_dora or has_residual:
+                    return None
+
+        if has_lora or has_dora or has_residual:
+            return None
 
         if (K % 8 != 0) or (N % 8 != 0):
             return None
@@ -438,6 +774,92 @@ class HipW8A8Linear(torch.nn.Module):
         K, N = self.in_features, self.out_features
         m_pad = self.get_m_pad(M)
         return (K % 8 == 0) and (N % 8 == 0) and (m_pad, N, K) not in _UNSUPPORTED_INT_MM_SHAPES
+
+    def can_fuse_epilogue(self, M: int, R: int, is_cuda: bool = True) -> bool:
+        return (
+            _FUSED_LORA_EPILOGUE
+            and _USE_TRITON_W8A8
+            and is_cuda
+            and M > 0
+            and R <= _W8A8_LORA_EPILOGUE_MAX_RANK
+        )
+
+    def forward_prequant_with_epilogue(
+        self,
+        x_int8: torch.Tensor,
+        x_sc: torch.Tensor,
+        orig_shape,
+        out_dtype: torch.dtype,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
+        M = x_sc.shape[0]
+        R = lora_h.shape[1] if lora_h is not None else 0
+        if not self.can_fuse_epilogue(M, R, x_int8.is_cuda):
+            return self.forward_prequant(x_int8, x_sc, orig_shape, out_dtype), False
+        K, N = self.in_features, self.out_features
+        dev = x_int8.device
+        if self.weight.device != dev:
+            w = self.weight.to(dev, non_blocking=True)
+            w_sc = self.weight_scale.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            w, w_sc, bias = self.weight, self.weight_scale, self.bias
+        M_pad = max(32, triton.cdiv(M, 8) * 8) if (M <= 16 or M % 8 != 0) else M
+        eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
+        out = self._forward_cuda_int8(
+            x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, eff_dtype,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+        )
+        if out is not None:
+            return out.reshape(*orig_shape, N), True
+        return self.forward_prequant(x_int8, x_sc, orig_shape, out_dtype), False
+
+    def forward_with_epilogue(
+        self,
+        x: torch.Tensor,
+        lora_h: torch.Tensor | None = None,
+        lora_up_t: torch.Tensor | None = None,
+        dora_scale: torch.Tensor | None = None,
+        block_r: int | None = None,
+        residual: torch.Tensor | None = None,
+        residual_scale=None,
+        residual_inplace: bool = False,
+    ) -> tuple[torch.Tensor, bool]:
+        orig_shape, orig_dtype = x.shape, x.dtype
+        M = x.numel() // self.in_features if x.numel() > 0 else 0
+        R = lora_h.shape[1] if lora_h is not None else 0
+        if not self.can_fuse_epilogue(M, R, x.is_cuda):
+            return self.forward(x), False
+
+        x_2d = x.reshape(M, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        dev = x_2d.device
+        K, N = self.in_features, self.out_features
+        out_dtype = orig_dtype if orig_dtype in (torch.bfloat16, torch.float16, torch.float32) else torch.bfloat16
+        eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
+        if self.weight.device != dev:
+            w = self.weight.to(dev, non_blocking=True)
+            w_sc = self.weight_scale.to(dev, non_blocking=True)
+            bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
+        else:
+            w, w_sc, bias = self.weight, self.weight_scale, self.bias
+        x_int8, x_sc = quantize_row_int8(x_2d, M_pad=None)
+        out = self._forward_cuda_int8(
+            x_int8, x_sc, w, w_sc, bias, M, N, K, M, eff_dtype,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+        )
+        if out is not None:
+            return out.reshape(*orig_shape[:-1], N), True
+        return self.forward(x), False
 
     def forward_prequant(
         self,
