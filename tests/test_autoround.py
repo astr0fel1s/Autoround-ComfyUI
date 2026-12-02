@@ -61,6 +61,7 @@ spatial_krea2 = importlib.import_module(f"{_PKG_NAME}.spatial_cache.krea2")
 block_patch_mod = importlib.import_module(f"{_PKG_NAME}.block_patch")
 higs_mod = importlib.import_module(f"{_PKG_NAME}.guidance.higs")
 dype_mod = importlib.import_module(f"{_PKG_NAME}.guidance.dype")
+cfg_cache_mod = importlib.import_module(f"{_PKG_NAME}.guidance.cfg_cache")
 seedvr_mod = importlib.import_module(f"{_PKG_NAME}.seedvr2d")
 dmd2_mod = importlib.import_module(f"{_PKG_NAME}.samplers.dmd2")
 noise_mod = importlib.import_module(f"{_PKG_NAME}.samplers.noise")
@@ -1322,6 +1323,174 @@ class TestSamplersAndNoise(unittest.TestCase):
         p1 = noise_mod._pyramid_noise(torch.Size([2, 4, 16, 16]), torch.device("cpu"), seed=42, batch_inds=[0, 2])
         p2 = noise_mod._pyramid_noise(torch.Size([1, 4, 16, 16]), torch.device("cpu"), seed=42, batch_inds=[2])
         self.assertTrue(torch.allclose(p1[1], p2[0]))
+
+
+class _CFGCachePatcher:
+    def __init__(self, ms=None):
+        self.model = SimpleNamespace(
+            model_sampling=ms or comfy.model_sampling.ModelSamplingDiscreteFlow()
+        )
+        self.wrappers = {}
+        self.callbacks = {}
+
+    def get_model_object(self, name):
+        return getattr(self.model, name)
+
+    def add_wrapper_with_key(self, wtype, key, fn):
+        self.wrappers.setdefault(wtype, {})[key] = fn
+
+    def add_callback_with_key(self, ctype, key, fn):
+        self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+    def clone(self):
+        return _CFGCachePatcher(self.model.model_sampling)
+
+
+class TestCFGCache(unittest.TestCase):
+    def test_cfg_cache_registration_and_noop(self):
+        self.assertIn("AutoRoundCFGCache", pkg.NODE_CLASS_MAPPINGS)
+        self.assertIn("AutoRoundCFGCache", pkg.NODE_DISPLAY_NAME_MAPPINGS)
+
+        mp_orig = SimpleNamespace(
+            model=SimpleNamespace(model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow()),
+            clone=lambda: None,
+        )
+        node = cfg_cache_mod.AutoRoundCFGCache()
+        self.assertIs(
+            node.patch(
+                mp_orig,
+                cache_interval=1,
+                warmup_steps=2,
+                start_percent=0.0,
+                end_percent=1.0,
+            )[0],
+            mp_orig,
+        )
+
+    def test_cfg_cache_guidance_interval_and_cfg_function(self):
+        import comfy.samplers
+
+        mp = _CFGCachePatcher()
+        cfg_cache_mod.apply_cfg_cache(
+            mp,
+            cache_interval=1,
+            warmup_steps=1,
+            start_percent=0.2,
+            end_percent=0.7,
+            extrapolate_scale=0.0,
+            high_freq_boost=1.0,
+        )
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.CALC_COND_BATCH]["autoround_cfg_cache"]
+        calls = []
+
+        def _exec(model, conds, x_in, timestep, model_options):
+            calls.append((float(timestep.reshape(-1)[0].item()), conds[1] is not None))
+            cond_out = x_in + 1.0
+            uncond_out = (x_in - 2.0) if conds[1] is not None else None
+            return [cond_out, uncond_out]
+
+        ms = mp.get_model_object("model_sampling")
+        s_before = float(ms.percent_to_sigma(0.1))
+        s_inside = float(ms.percent_to_sigma(0.5))
+        s_after = float(ms.percent_to_sigma(0.85))
+        x = torch.zeros((1, 4, 8, 8))
+        conds = [[{"c": 1}], [{"u": 1}]]
+
+        out_before = wrapper(_exec, None, conds, x, torch.tensor([s_before]), {})
+        self.assertEqual(calls[-1][1], False)
+        self.assertTrue(torch.allclose(out_before[1], out_before[0]))
+        cfg_before = comfy.samplers.cfg_function(None, out_before[0], out_before[1], 5.0, x, torch.tensor([s_before]))
+        self.assertTrue(torch.allclose(cfg_before, out_before[0]))
+
+        out_inside = wrapper(_exec, None, conds, x, torch.tensor([s_inside]), {})
+        self.assertEqual(calls[-1][1], True)
+        self.assertTrue(torch.allclose(out_inside[1], x - 2.0))
+
+        out_after = wrapper(_exec, None, conds, x, torch.tensor([s_after]), {})
+        self.assertEqual(calls[-1][1], False)
+        self.assertTrue(torch.allclose(out_after[1], out_after[0]))
+
+    def test_cfg_cache_interval_extrapolate_hfreq_reset_and_cleanup(self):
+        import comfy.samplers
+
+        mp = _CFGCachePatcher()
+        cfg_cache_mod.apply_cfg_cache(
+            mp,
+            cache_interval=2,
+            warmup_steps=2,
+            start_percent=0.0,
+            end_percent=1.0,
+            extrapolate_scale=0.5,
+            high_freq_boost=1.0,
+        )
+        wrapper = mp.wrappers[comfy.patcher_extension.WrappersMP.CALC_COND_BATCH]["autoround_cfg_cache"]
+        calls = []
+
+        def _exec(model, conds, x_in, timestep, model_options):
+            s = float(timestep.reshape(-1)[0].item())
+            has_u = conds[1] is not None
+            calls.append((s, has_u))
+            cond_out = torch.full_like(x_in, 10.0)
+            delta_true = torch.full_like(x_in, 1.0 + (1.0 - s))
+            uncond_out = (cond_out - delta_true) if has_u else None
+            return [cond_out, uncond_out]
+
+        x = torch.zeros((1, 4, 8, 8))
+        conds = [[{"c": 1}], [{"u": 1}]]
+        sigmas = [1.0, 0.8, 0.6, 0.4, 0.2]
+        outs = [wrapper(_exec, None, conds, x, torch.tensor([s]), {}) for s in sigmas]
+
+        # warmup=2 -> steps 0,1 full; step 2 cached; step 3 full; step 4 cached
+        self.assertEqual([c[1] for c in calls], [True, True, False, True, False])
+
+        # Step 2: delta_prev=1.2, delta_prev2=1.0, dt_ratio=1.0, extrapolate_scale=0.5 -> delta_est=1.3 -> uncond_est=8.7
+        self.assertTrue(torch.allclose(outs[2][1], torch.full_like(x, 8.7), atol=1e-5))
+        cfg_res = comfy.samplers.cfg_function(None, outs[2][0], outs[2][1], 4.0, x, torch.tensor([0.6]))
+        self.assertTrue(torch.allclose(cfg_res, torch.full_like(x, 10.0 + 3.0 * 1.3), atol=1e-5))
+
+        # Same-sigma multi-stage call at 0.2 must not advance step counter or corrupt state
+        out_same = wrapper(_exec, None, conds, x, torch.tensor([0.2]), {})
+        self.assertEqual(calls[-1][1], False)
+        self.assertTrue(torch.allclose(out_same[1], outs[4][1], atol=1e-5))
+
+        # uncond is None passthrough
+        out_cfg1 = wrapper(_exec, None, [conds[0], None], x, torch.tensor([0.1]), {})
+        self.assertIsNone(out_cfg1[1])
+
+        # Higher sigma triggers automatic reset -> runs warmup full pass again
+        wrapper(_exec, None, conds, x, torch.tensor([1.0]), {})
+        self.assertEqual(calls[-1][1], True)
+
+        # Shape change triggers automatic reset
+        x_big = torch.zeros((1, 4, 16, 16))
+        wrapper(_exec, None, conds, x_big, torch.tensor([0.8]), {})
+        self.assertEqual(calls[-1][1], True)
+
+        # High-frequency boost works cleanly for 4D and 5D tensors
+        mp_hf = _CFGCachePatcher()
+        cfg_cache_mod.apply_cfg_cache(
+            mp_hf, cache_interval=2, warmup_steps=1, start_percent=0.0, end_percent=1.0,
+            extrapolate_scale=0.0, high_freq_boost=1.2,
+        )
+        w_hf = mp_hf.wrappers[comfy.patcher_extension.WrappersMP.CALC_COND_BATCH]["autoround_cfg_cache"]
+
+        def _exec_hf(model, conds, x_in, timestep, model_options):
+            c = torch.zeros_like(x_in)
+            u = -x_in if conds[1] is not None else None
+            return [c, u]
+
+        for shp in ((1, 4, 8, 8), (1, 4, 2, 8, 8)):
+            xt = torch.randn(shp)
+            w_hf(_exec_hf, None, conds, xt, torch.tensor([1.0]), {})
+            out_hf = w_hf(_exec_hf, None, conds, xt, torch.tensor([0.5]), {})
+            self.assertEqual(out_hf[1].shape, shp)
+            self.assertFalse(torch.isnan(out_hf[1]).any())
+
+        # Cleanup callback clears cached tensors
+        self.assertIsNotNone(w_hf._state["delta_prev"])
+        for cb in mp_hf.callbacks[comfy.patcher_extension.CallbacksMP.ON_CLEANUP]["autoround_cfg_cache"]:
+            cb()
+        self.assertIsNone(w_hf._state["delta_prev"])
 
 
 if __name__ == "__main__":

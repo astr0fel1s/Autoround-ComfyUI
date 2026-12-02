@@ -69,16 +69,21 @@ def sample_dmd2_flow(
             eps_hat = (x - denoised) / sigma_cur
 
         # Keep stochastic cleanup on mid-sigmas, lock deterministic Euler on the last re-noising hop
-        step_eta = 0.0 if (i >= len(sigmas) - 3) else eta
+        if i >= len(sigmas) - 3:
+            step_eta = 0.0
+        elif i == len(sigmas) - 4:
+            step_eta = 0.5 * eta
+        else:
+            step_eta = eta
 
-        if eta <= 0.0:
+        if step_eta <= 0.0:
             eps_mix = eps_hat
-        elif eta >= 1.0:
+        elif step_eta >= 1.0:
             eps_mix = noise_sampler(sigma_cur, sigma_next)
         else:
             eps_mix = (
-                math.sqrt(max(0.0, 1.0 - eta * eta)) * eps_hat
-                + eta * noise_sampler(sigma_cur, sigma_next)
+                math.sqrt(max(0.0, 1.0 - step_eta * step_eta)) * eps_hat
+                + step_eta * noise_sampler(sigma_cur, sigma_next)
             )
 
         if is_flow:
