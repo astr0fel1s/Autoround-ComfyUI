@@ -28,10 +28,14 @@ from .guidance import (
 )
 from .samplers import (
     register_dmd2_samplers,
+    register_foveated_samplers,
+    register_detail_schedulers,
     NODE_CLASS_MAPPINGS as SAMPLER_NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as SAMPLER_NODE_DISPLAY_NAME_MAPPINGS,
 )
 register_dmd2_samplers()
+register_foveated_samplers()
+register_detail_schedulers()
 from .nim_chat import (
     NODE_CLASS_MAPPINGS as NIM_NODES,
     NODE_DISPLAY_NAME_MAPPINGS as NIM_NAMES,

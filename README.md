@@ -16,6 +16,8 @@ A [ComfyUI](https://github.com/comfyanonymous/ComfyUI) custom-node extension for
 - **SeedVR2D VAE (2D Still-Image & Video Fast Path)** (`SeedVR2DVAE`): Patches SeedVR2 `VideoAutoencoderKLWrapper` 3D convolutions/upsamplers/downsamplers to use `Conv2d` fast paths (with in-place GroupNorm+SiLU for `Encoder3D` and high-res VAEs) without mutating sibling VAE branches.
 - **Save Image (JXL) / Load Image (JXL)** (`SaveImageJXL`, `LoadImageJXL`): JPEG XL image I/O with optional ComfyUI workflow EXIF metadata.
 - **DMD2 Flow Sampler** (`SamplerDMD2Flow` + `dmd2_flow_low`, `dmd2_flow`, `dmd2_flow_high`, `dmd2_flow_lcm` KSampler presets): Hybrid Euler/LCM consistency sampler for flow-matching and epsilon models.
+- **Foveated Flow Sampler** (`SamplerFoveatedFlow` + `foveated_flow`, `foveated_flow_detail`, `foveated_flow_ode` KSampler presets): FLSampler-inspired 1-NFE/step sampler tracking latent velocity to focus high-frequency detail and consistency noise on active focal regions, with damped 2nd-order multistep correction.
+- **Distilled Detail Scheduler** (`DistilledDetailScheduler` + `distilled_detail`, `distilled_balanced`, `distilled_turbo` KSampler scheduler presets): Detail-biased sigma schedule for 4–8 step distilled models allocating more budget to mid-to-low detail sigmas (`~0.55 → 0.08`) with a non-wasted final step floor.
 - **Spectral / Pyramid Noise** (`SpectralPyramidNoise`): 2D FFT spectral-tilted and multi-scale pyramid Gaussian noise generator.
 - **OpenAI-Compat Chat (Multi-Provider)** (`OpenAICompatChat`): Prompt/chat helper supporting **NIM**, **Groq**, **OpenRouter**, **AI Studio / Gemini**, **OpenCode Go**, **Mistral**, **Local** (e.g. llama.cpp), and **Custom** endpoints with env-var API keys and dynamic widget presets.
 

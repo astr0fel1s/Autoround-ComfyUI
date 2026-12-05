@@ -40,6 +40,7 @@ def sample_dmd2_flow(
 
     is_flow = _is_flow_model(model)
     s_in = x.new_ones([x.shape[0]])
+    sigma_max = max(float(sigmas[0].item()), 1e-6) if len(sigmas) > 0 else 1.0
 
     for i in trange(len(sigmas) - 1, disable=disable):
         sigma_cur = sigmas[i]
@@ -68,13 +69,12 @@ def sample_dmd2_flow(
         else:
             eps_hat = (x - denoised) / sigma_cur
 
-        # Keep stochastic cleanup on mid-sigmas, lock deterministic Euler on the last re-noising hop
-        if i >= len(sigmas) - 3:
+        # Sigma-aware taper: keep stochastic cleanup on mid-sigmas, lock deterministic Euler on final hop
+        next_norm = float(sigma_next.item()) / sigma_max
+        if (len(sigmas) >= 4 and i >= len(sigmas) - 3) or next_norm <= 0.10:
             step_eta = 0.0
-        elif i == len(sigmas) - 4:
-            step_eta = 0.5 * eta
         else:
-            step_eta = eta
+            step_eta = eta * min(1.0, (next_norm - 0.10) / 0.25)
 
         if step_eta <= 0.0:
             eps_mix = eps_hat

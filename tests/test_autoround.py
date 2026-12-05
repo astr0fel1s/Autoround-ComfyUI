@@ -1324,6 +1324,174 @@ class TestSamplersAndNoise(unittest.TestCase):
         p2 = noise_mod._pyramid_noise(torch.Size([1, 4, 16, 16]), torch.device("cpu"), seed=42, batch_inds=[2])
         self.assertTrue(torch.allclose(p1[1], p2[0]))
 
+    def test_dmd2_4step_and_8step_schedules(self):
+        x = torch.ones((1, 4, 8, 8))
+        for sigmas in (
+            torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0]),
+            torch.tensor([1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125, 0.0]),
+        ):
+            out = dmd2_mod.sample_dmd2_flow(
+                lambda x_in, s_in, **kw: torch.zeros_like(x_in),
+                x,
+                sigmas,
+                eta=0.45,
+                disable=True,
+                noise_sampler=lambda s0, s1: torch.zeros_like(x),
+            )
+            self.assertEqual(out.shape, x.shape)
+            self.assertTrue(torch.allclose(out, torch.zeros_like(x), atol=1e-5))
+
+    def test_distilled_detail_scheduler_and_registration(self):
+        sched_mod = importlib.import_module(f"{_PKG_NAME}.samplers.scheduler")
+        import comfy.samplers
+
+        for sname in ("distilled_detail", "distilled_balanced", "distilled_turbo"):
+            self.assertIn(sname, comfy.samplers.SCHEDULER_HANDLERS)
+            self.assertIn(sname, comfy.samplers.SCHEDULER_NAMES)
+            self.assertIn(sname, comfy.samplers.KSampler.SCHEDULERS)
+        self.assertIn("DistilledDetailScheduler", pkg.NODE_CLASS_MAPPINGS)
+
+        ms_flow = comfy.model_sampling.ModelSamplingDiscreteFlow()
+        ms_flow.set_parameters(shift=3.0)
+        sig_detail = sched_mod.distilled_detail_scheduler(ms_flow, 8, detail_bias=0.70, min_sigma_floor=0.075)
+        sig_simple = comfy.samplers.simple_scheduler(ms_flow, 8)
+        self.assertEqual(len(sig_detail), 9)
+        self.assertAlmostEqual(float(sig_detail[0]), float(ms_flow.sigma_max), places=4)
+        self.assertEqual(float(sig_detail[-1]), 0.0)
+        self.assertGreaterEqual(float(sig_detail[-2]), 0.074 * float(ms_flow.sigma_max))
+        # Strictly decreasing
+        self.assertTrue(torch.all(sig_detail[:-1] > sig_detail[1:]))
+
+        # Allocates more steps in the detail band [0.05, 0.55] than simple_scheduler(shift=3)
+        in_detail = int(((sig_detail[:-1] >= 0.05) & (sig_detail[:-1] <= 0.55)).sum().item())
+        in_simple = int(((sig_simple[:-1] >= 0.05) & (sig_simple[:-1] <= 0.55)).sum().item())
+        self.assertGreaterEqual(in_detail, in_simple)
+
+        # V3 DynamicCombo schema + denoise < 1.0 + custom preset + non-flow ModelSamplingDiscrete
+        info = sched_mod.DistilledDetailScheduler.GET_NODE_INFO_V1()
+        preset_type, preset_meta = info["input"]["required"]["preset"]
+        self.assertEqual(preset_type, "COMFY_DYNAMICCOMBO_V3")
+        opts = {o["key"]: o["inputs"]["required"] for o in preset_meta["options"]}
+        for k in ("8-step detail", "8-step balanced", "4-step turbo"):
+            self.assertEqual(opts[k], {})
+        self.assertEqual(set(opts["custom"].keys()), {"detail_bias", "min_sigma_floor", "shift_override"})
+
+        mp_flow = SimpleNamespace(get_model_object=lambda name: ms_flow)
+        out_denoise = sched_mod.DistilledDetailScheduler.execute(
+            mp_flow, {"preset": "8-step detail"}, 4, 0.5
+        )
+        self.assertEqual(len(out_denoise[0]), 5)
+
+        out_custom = sched_mod.DistilledDetailScheduler.execute(
+            mp_flow,
+            {
+                "preset": "custom",
+                "detail_bias": 0.40,
+                "min_sigma_floor": 0.12,
+                "shift_override": 2.0,
+            },
+            8,
+            1.0,
+        )
+        self.assertEqual(len(out_custom[0]), 9)
+        self.assertGreaterEqual(float(out_custom[0][-2]), 0.119 * float(ms_flow.sigma_max))
+        self.assertFalse(torch.allclose(out_custom[0], sig_detail))
+
+        ms_eps = comfy.model_sampling.ModelSamplingDiscrete()
+        sig_eps = sched_mod.distilled_detail_scheduler(ms_eps, 8, detail_bias=0.60, min_sigma_floor=0.08)
+        self.assertEqual(len(sig_eps), 9)
+        self.assertEqual(float(sig_eps[-1]), 0.0)
+        self.assertTrue(torch.all(sig_eps[:-1] > sig_eps[1:]))
+
+    def test_foveated_flow_sampler_4d_5d_and_localization(self):
+        fov_mod = importlib.import_module(f"{_PKG_NAME}.samplers.foveated")
+        import comfy.samplers
+        import comfy.k_diffusion.sampling as k_sampling
+
+        for pname in ("foveated_flow", "foveated_flow_detail", "foveated_flow_ode"):
+            self.assertIn(pname, comfy.samplers.KSampler.SAMPLERS)
+            self.assertTrue(hasattr(k_sampling, f"sample_{pname}"))
+        self.assertIn("SamplerFoveatedFlow", pkg.NODE_CLASS_MAPPINGS)
+
+        info = fov_mod.SamplerFoveatedFlow.GET_NODE_INFO_V1()
+        preset_type, preset_meta = info["input"]["required"]["preset"]
+        self.assertEqual(preset_type, "COMFY_DYNAMICCOMBO_V3")
+        opts = {o["key"]: o["inputs"]["required"] for o in preset_meta["options"]}
+        for k in ("ode", "balanced", "detail"):
+            self.assertEqual(opts[k], {})
+        self.assertEqual(
+            set(opts["custom"].keys()),
+            {"eta", "fovea_detail", "fovea_eta", "multistep_order", "fovea_blur_passes"},
+        )
+
+        out_ode = fov_mod.SamplerFoveatedFlow.execute({"preset": "ode"})
+        self.assertEqual(out_ode[0].extra_options["eta"], 0.0)
+        self.assertEqual(out_ode[0].extra_options["fovea_detail"], 0.25)
+
+        out_custom = fov_mod.SamplerFoveatedFlow.execute({
+            "preset": "custom",
+            "eta": 0.12,
+            "fovea_detail": 0.22,
+            "fovea_eta": 0.5,
+            "multistep_order": 0.18,
+            "fovea_blur_passes": 3,
+        })
+        self.assertEqual(out_custom[0].extra_options["eta"], 0.12)
+        self.assertEqual(out_custom[0].extra_options["fovea_blur_passes"], 3)
+
+        # Fovea mask localizes onto high-velocity half and is zero on flat latents
+        prev = torch.zeros((1, 4, 16, 16))
+        cur = torch.zeros((1, 4, 16, 16))
+        cur[:, :, :, :8] = 2.0  # active left half, flat right half
+        mask = fov_mod._compute_fovea_mask(cur, prev, blur_passes=2)
+        self.assertEqual(mask.shape, (1, 1, 16, 16))
+        self.assertGreater(float(mask[:, :, :, :4].mean()), float(mask[:, :, :, 12:].mean()) + 0.5)
+        self.assertTrue(torch.allclose(fov_mod._compute_fovea_mask(prev, prev), prev[:, :1]))
+
+        # 4D Flow + 5D Video + non-flow, exact 1 NFE/step, deterministic when eta=0
+        sigmas = torch.tensor([1.0, 0.7, 0.45, 0.25, 0.1, 0.0])
+        for shape in ((1, 4, 16, 16), (1, 4, 2, 12, 12)):
+            nfe = [0]
+            target = torch.randn(shape)
+
+            def _model(x_in, s_in, **kw):
+                nfe[0] += 1
+                return target + 0.1 * x_in
+
+            _model.model_sampling = comfy.model_sampling.CONST()
+            x0 = torch.randn(shape)
+            out_a = fov_mod.sample_foveated_flow(
+                _model, x0.clone(), sigmas, eta=0.0, fovea_detail=0.35, fovea_eta=0.0, multistep_order=0.4, disable=True
+            )
+            self.assertEqual(nfe[0], len(sigmas) - 1)
+            out_b = fov_mod.sample_foveated_flow(
+                _model, x0.clone(), sigmas, eta=0.0, fovea_detail=0.35, fovea_eta=0.0, multistep_order=0.4, disable=True
+            )
+            self.assertTrue(torch.allclose(out_a, out_b))
+            self.assertFalse(torch.isnan(out_a).any())
+
+        # Stochastic foveated_eta path & non-flow model
+        nfe_nf = [0]
+
+        def _eps_model(x_in, s_in, **kw):
+            nfe_nf[0] += 1
+            return 0.5 * x_in
+
+        _eps_model.model_sampling = comfy.model_sampling.ModelSamplingDiscrete()
+        out_nf = fov_mod.sample_foveated_flow(
+            _eps_model,
+            torch.randn((1, 4, 12, 12)),
+            sigmas,
+            eta=0.35,
+            fovea_detail=0.3,
+            fovea_eta=0.4,
+            multistep_order=0.35,
+            disable=True,
+            noise_sampler=lambda s0, s1: torch.ones((1, 4, 12, 12)),
+        )
+        self.assertEqual(nfe_nf[0], len(sigmas) - 1)
+        self.assertFalse(torch.isnan(out_nf).any())
+
 
 class _CFGCachePatcher:
     def __init__(self, ms=None):
