@@ -24,6 +24,62 @@ def _gaussian_blur_2d(x: torch.Tensor) -> torch.Tensor:
     return x_f.reshape(orig_shape)
 
 
+def _normalize_spatial_energy(energy: torch.Tensor, blur_passes: int = 2) -> torch.Tensor:
+    """Smooth spatial energy and normalize per-sample to [0, 1] via 95th percentile."""
+    e = energy.float()
+    for _ in range(max(1, int(blur_passes))):
+        e = _gaussian_blur_2d(e)
+
+    b = e.shape[0]
+    flat = e.reshape(b, -1)
+    lo = flat.amin(dim=1, keepdim=True)
+    n_elem = flat.shape[1]
+    if n_elem > 1:
+        if n_elem <= 1_000_000:
+            hi = torch.quantile(flat, 0.95, dim=1, keepdim=True)
+        else:
+            k = max(1, min(n_elem, int(0.95 * (n_elem - 1)) + 1))
+            hi = flat.kthvalue(k, dim=1, keepdim=True).values
+    else:
+        hi = flat.amax(dim=1, keepdim=True)
+
+    span = hi - lo
+    view_shape = (b, 1) + (1,) * (e.ndim - 2)
+    lo_v = lo.view(view_shape)
+    span_v = span.clamp(min=1e-8).view(view_shape)
+    m = ((e - lo_v) / span_v).clamp(0.0, 1.0)
+    valid = (span > 1e-8).to(e.dtype).view(view_shape)
+    return m * valid
+
+
+def compute_fovea_mask(
+    denoised: torch.Tensor,
+    prev_denoised: torch.Tensor | None = None,
+    blur_passes: int = 2,
+    spatial_weight: float = 0.25,
+) -> torch.Tensor:
+    """Build smooth hybrid spatial focus mask M in [0, 1] from raw denoised latents (4D/5D)."""
+    d_f32 = denoised.float()
+    sw = max(0.0, min(1.0, float(spatial_weight)))
+
+    m_spatial = None
+    if sw > 0.0:
+        d_hp = d_f32 - _gaussian_blur_2d(d_f32)
+        m_spatial = _normalize_spatial_energy(d_hp.abs().mean(dim=1, keepdim=True), blur_passes=blur_passes)
+
+    if prev_denoised is None:
+        if m_spatial is None:
+            return torch.zeros((d_f32.shape[0], 1) + d_f32.shape[2:], device=d_f32.device, dtype=torch.float32)
+        # Damp step-0 spatial mask so noisy initial latents are never over-boosted
+        m = min(sw, 0.35) * m_spatial
+        return m * m * (3.0 - 2.0 * m)
+
+    vel = (d_f32 - prev_denoised.float()).pow(2).mean(dim=1, keepdim=True).sqrt()
+    m_vel = _normalize_spatial_energy(vel, blur_passes=blur_passes)
+    m = m_vel if m_spatial is None else ((1.0 - sw) * m_vel + sw * m_spatial)
+    return m * m * (3.0 - 2.0 * m)
+
+
 def apply_higs(
     model_patcher,
     w_higs: float = 0.35,
@@ -34,6 +90,9 @@ def apply_higs(
     w_low_mult: float = 1.0,
     w_high_mult: float = 1.0,
     max_norm_ratio: float = 0.0,
+    fovea_strength: float = 0.0,
+    fovea_spatial_weight: float = 0.25,
+    fovea_blur_passes: int = 2,
 ) -> None:
     ms = model_patcher.get_model_object("model_sampling")
     sigma_max = max(float(ms.sigma_max), 1e-6)
@@ -43,6 +102,8 @@ def apply_higs(
     state = {
         "ema": None,
         "last_sigma": None,
+        "prev_denoised": None,
+        "fovea_ema": None,
     }
 
     def _post_cfg(args):
@@ -58,12 +119,33 @@ def apply_higs(
             or (state["last_sigma"] is not None and cur_sigma > state["last_sigma"] + 1e-6)
         )
         if is_new_run:
-            state["ema"] = denoised.detach().float().clone()
+            raw_f32 = denoised.detach().float().clone()
+            state["ema"] = raw_f32
+            state["prev_denoised"] = raw_f32
             state["last_sigma"] = cur_sigma
+            state["fovea_ema"] = (
+                compute_fovea_mask(
+                    denoised,
+                    None,
+                    blur_passes=fovea_blur_passes,
+                    spatial_weight=fovea_spatial_weight,
+                )
+                if fovea_strength > 0.0
+                else None
+            )
             return denoised
 
         prev_ema = state["ema"]
         out = denoised
+
+        if fovea_strength > 0.0 and cur_sigma < state["last_sigma"] - 1e-6 and cur_sigma >= end_sigma - 1e-5:
+            m_cur = compute_fovea_mask(
+                denoised,
+                state["prev_denoised"],
+                blur_passes=fovea_blur_passes,
+                spatial_weight=fovea_spatial_weight,
+            )
+            state["fovea_ema"] = m_cur if state["fovea_ema"] is None else (0.65 * m_cur + 0.35 * state["fovea_ema"])
 
         # Apply guidance inside [end_sigma, start_sigma]
         if w_higs != 0.0 and (end_sigma - 1e-5 <= cur_sigma <= start_sigma + 1e-5):
@@ -79,9 +161,14 @@ def apply_higs(
                 delta_par = proj.view_as(delta)
                 delta = delta + (eta - 1.0) * delta_par
 
-            if w_low_mult != 1.0 or w_high_mult != 1.0:
+            fovea_active = fovea_strength > 0.0 and state["fovea_ema"] is not None
+            if w_low_mult != 1.0 or w_high_mult != 1.0 or fovea_active:
                 delta_low = _gaussian_blur_2d(delta)
                 delta_high = delta - delta_low
+                if fovea_active:
+                    fs = max(0.0, min(1.0, float(fovea_strength)))
+                    fovea_gain = (1.0 - 0.75 * fs) + fs * state["fovea_ema"]
+                    delta_high = delta_high * fovea_gain
                 delta = w_low_mult * delta_low + w_high_mult * delta_high
 
             update = w_higs * delta
@@ -94,11 +181,13 @@ def apply_higs(
 
             out = (d_f32 + update).to(denoised.dtype)
 
-        # Advance EMA with step-size-invariant decay when sigma moves forward
+        # Advance EMA and raw prev_denoised with step-size-invariant decay when sigma moves forward
         if cur_sigma < state["last_sigma"] - 1e-6:
             dt_norm = (state["last_sigma"] - cur_sigma) / sigma_max
             alpha_eff = 1.0 - (1.0 - ema_alpha) ** (dt_norm / 0.125)
-            state["ema"] = alpha_eff * denoised.detach().float() + (1.0 - alpha_eff) * prev_ema
+            raw_f32 = denoised.detach().float()
+            state["ema"] = alpha_eff * raw_f32 + (1.0 - alpha_eff) * prev_ema
+            state["prev_denoised"] = raw_f32
             state["last_sigma"] = cur_sigma
 
         return out
@@ -106,6 +195,8 @@ def apply_higs(
     def _clear_state(*_args):
         state["ema"] = None
         state["last_sigma"] = None
+        state["prev_denoised"] = None
+        state["fovea_ema"] = None
 
     # disable_cfg1_optimization=False keeps cfg=1.0 fast (no uncond pass!)
     model_patcher.set_model_sampler_post_cfg_function(_post_cfg, disable_cfg1_optimization=False)
@@ -197,6 +288,26 @@ class AutoRoundHiGS:
                         "tooltip": "APG-style L2 norm clamp on the HiGS update relative to the denoised latent (0.0 = off). Try 0.15-0.35 when pushing w_higs or w_high_mult high to prevent blown-out norms.",
                     },
                 ),
+                "fovea_strength": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Foveated HiGS: weights high-frequency detail guidance toward active focal regions while keeping smooth backgrounds calmer (0.0 = uniform HiGS).",
+                    },
+                ),
+                "fovea_spatial_weight": (
+                    "FLOAT",
+                    {
+                        "default": 0.25,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Blend of local spatial detail energy vs step-to-step velocity in the Foveated HiGS mask.",
+                    },
+                ),
             },
         }
 
@@ -214,6 +325,8 @@ class AutoRoundHiGS:
         w_low_mult=1.0,
         w_high_mult=1.0,
         max_norm_ratio=0.0,
+        fovea_strength=0.0,
+        fovea_spatial_weight=0.25,
     ):
         if w_higs == 0.0 or start_percent >= end_percent or (w_low_mult == 0.0 and w_high_mult == 0.0):
             return (model,)
@@ -228,6 +341,8 @@ class AutoRoundHiGS:
             w_low_mult=w_low_mult,
             w_high_mult=w_high_mult,
             max_norm_ratio=max_norm_ratio,
+            fovea_strength=fovea_strength,
+            fovea_spatial_weight=fovea_spatial_weight,
         )
         return (m,)
 

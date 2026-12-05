@@ -3,6 +3,7 @@ import os
 import sys
 import types
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 
 import torch
@@ -1421,12 +1422,13 @@ class TestSamplersAndNoise(unittest.TestCase):
             self.assertEqual(opts[k], {})
         self.assertEqual(
             set(opts["custom"].keys()),
-            {"eta", "fovea_detail", "fovea_eta", "multistep_order", "fovea_blur_passes"},
+            {"eta", "fovea_detail", "fovea_eta", "multistep_order", "fovea_blur_passes", "fovea_spatial_weight"},
         )
 
         out_ode = fov_mod.SamplerFoveatedFlow.execute({"preset": "ode"})
         self.assertEqual(out_ode[0].extra_options["eta"], 0.0)
         self.assertEqual(out_ode[0].extra_options["fovea_detail"], 0.25)
+        self.assertEqual(out_ode[0].extra_options["fovea_spatial_weight"], 0.25)
 
         out_custom = fov_mod.SamplerFoveatedFlow.execute({
             "preset": "custom",
@@ -1435,9 +1437,11 @@ class TestSamplersAndNoise(unittest.TestCase):
             "fovea_eta": 0.5,
             "multistep_order": 0.18,
             "fovea_blur_passes": 3,
+            "fovea_spatial_weight": 0.30,
         })
         self.assertEqual(out_custom[0].extra_options["eta"], 0.12)
         self.assertEqual(out_custom[0].extra_options["fovea_blur_passes"], 3)
+        self.assertEqual(out_custom[0].extra_options["fovea_spatial_weight"], 0.30)
 
         # Fovea mask localizes onto high-velocity half and is zero on flat latents
         prev = torch.zeros((1, 4, 16, 16))
@@ -1491,6 +1495,178 @@ class TestSamplersAndNoise(unittest.TestCase):
         )
         self.assertEqual(nfe_nf[0], len(sigmas) - 1)
         self.assertFalse(torch.isnan(out_nf).any())
+
+    def test_hybrid_fovea_mask_step0_raw_no_feedback_and_5d(self):
+        fov_mod = importlib.import_module(f"{_PKG_NAME}.samplers.foveated")
+        self.assertIs(fov_mod.compute_fovea_mask, higs_mod.compute_fovea_mask)
+
+        # Step-0 behavior (prev_denoised=None): textured half > flat half, damped max <= 0.30
+        d_tex = torch.zeros((1, 4, 16, 16))
+        yy, xx = torch.meshgrid(torch.arange(16), torch.arange(16), indexing="ij")
+        checker = ((yy + xx) % 2 * 2 - 1).float()
+        d_tex[:, :, :, :8] = checker[:, :8]
+        m_step0 = higs_mod.compute_fovea_mask(d_tex, None, blur_passes=2, spatial_weight=0.25)
+        self.assertEqual(m_step0.shape, (1, 1, 16, 16))
+        self.assertGreater(float(m_step0[:, :, :, :4].mean()), float(m_step0[:, :, :, 12:].mean()) + 0.02)
+        self.assertLessEqual(float(m_step0.max()), 0.30)
+
+        # Flat latent and spatial_weight=0.0 at step 0 both return zeros
+        self.assertTrue(torch.allclose(higs_mod.compute_fovea_mask(torch.ones((1, 4, 16, 16)), None), torch.zeros((1, 1, 16, 16))))
+        self.assertTrue(torch.allclose(higs_mod.compute_fovea_mask(d_tex, None, spatial_weight=0.0), torch.zeros((1, 1, 16, 16))))
+
+        # 5D video hybrid mask
+        prev_5d = torch.zeros((1, 4, 2, 12, 12))
+        cur_5d = torch.zeros((1, 4, 2, 12, 12))
+        cur_5d[:, :, :, :, :6] = 2.0
+        m_5d = higs_mod.compute_fovea_mask(cur_5d, prev_5d, blur_passes=2, spatial_weight=0.25)
+        self.assertEqual(m_5d.shape, (1, 1, 2, 12, 12))
+        self.assertGreater(float(m_5d[:, :, :, :, :3].mean()), float(m_5d[:, :, :, :, 9:].mean()) + 0.3)
+
+        # Raw-tensor no-feedback check inside sample_foveated_flow
+        sigmas = torch.tensor([1.0, 0.7, 0.45, 0.25, 0.0])
+        raw_outputs = []
+        recorded_calls = []
+
+        def _model(x_in, s_in, **kw):
+            out = x_in * 0.5 + d_tex
+            raw_outputs.append(out.clone())
+            return out
+
+        _model.model_sampling = comfy.model_sampling.CONST()
+        orig_fn = fov_mod.compute_fovea_mask
+
+        def _spy(d_arg, prev_arg=None, **kw):
+            recorded_calls.append((d_arg.detach().clone(), None if prev_arg is None else prev_arg.detach().clone()))
+            return orig_fn(d_arg, prev_arg, **kw)
+
+        with mock.patch.object(fov_mod, "compute_fovea_mask", side_effect=_spy):
+            fov_mod.sample_foveated_flow(
+                _model,
+                torch.randn((1, 4, 16, 16)),
+                sigmas,
+                eta=0.0,
+                fovea_detail=0.5,
+                fovea_eta=0.0,
+                multistep_order=0.25,
+                fovea_spatial_weight=0.25,
+                disable=True,
+            )
+
+        self.assertEqual(len(recorded_calls), len(raw_outputs))
+        for idx, (d_seen, prev_seen) in enumerate(recorded_calls):
+            self.assertTrue(torch.allclose(d_seen, raw_outputs[idx]))
+            if idx == 0:
+                self.assertIsNone(prev_seen)
+            else:
+                self.assertTrue(torch.allclose(prev_seen, raw_outputs[idx - 1]))
+
+    def test_foveated_higs_localization_raw_no_feedback_5d_and_compat(self):
+        class _HiGSPatcher:
+            def __init__(self):
+                self.model = SimpleNamespace(model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow())
+                self.callbacks = {}
+                self.post_cfg = []
+                self.disable_cfg1_flags = []
+
+            def get_model_object(self, name):
+                return getattr(self.model, name)
+
+            def set_model_sampler_post_cfg_function(self, fn, disable_cfg1_optimization=False):
+                self.post_cfg.append(fn)
+                self.disable_cfg1_flags.append(disable_cfg1_optimization)
+
+            def add_callback_with_key(self, ctype, key, fn):
+                self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+            def clone(self):
+                return _HiGSPatcher()
+
+        # Backward compatibility + fovea_strength=0.0 bit-for-bit match + CFG=1.0 0-extra-NFE flag
+        mp_base = _HiGSPatcher()
+        mp_fov0 = _HiGSPatcher()
+        higs_mod.apply_higs(mp_base, w_higs=0.5, eta=0.5, start_percent=0.0, end_percent=0.85)
+        higs_mod.apply_higs(mp_fov0, w_higs=0.5, eta=0.5, start_percent=0.0, end_percent=0.85, fovea_strength=0.0)
+        self.assertEqual(mp_fov0.disable_cfg1_flags, [False])
+
+        d0 = torch.zeros((1, 4, 16, 16))
+        yy, xx = torch.meshgrid(torch.arange(16), torch.arange(16), indexing="ij")
+        checker = ((yy + xx) % 2 * 2 - 1).float()
+        d1 = torch.zeros((1, 4, 16, 16))
+        d1[:, :, :, :8] = checker[:, :8]
+        d1[:, :, :, 8:] = 0.1 * checker[:, 8:]
+
+        mp_base.post_cfg[0]({"denoised": d0, "sigma": torch.tensor([1.0])})
+        mp_fov0.post_cfg[0]({"denoised": d0, "sigma": torch.tensor([1.0])})
+        out_base = mp_base.post_cfg[0]({"denoised": d1, "sigma": torch.tensor([0.5])})
+        out_fov0 = mp_fov0.post_cfg[0]({"denoised": d1, "sigma": torch.tensor([0.5])})
+        self.assertTrue(torch.allclose(out_base, out_fov0))
+
+        # Node patch backward compatibility (old positional/kwarg call without new args)
+        node = higs_mod.AutoRoundHiGS()
+        patched = node.patch(mp_base, w_higs=0.35, eta=0.5, start_percent=0.0, end_percent=0.85)[0]
+        self.assertEqual(len(patched.post_cfg), 1)
+        self.assertEqual(patched.disable_cfg1_flags, [False])
+
+        # Spatial localization (4D and 5D), smooth background floor, sigma window, raw no-feedback
+        for shape in ((1, 4, 16, 16), (1, 4, 2, 16, 16)):
+            mp_f = _HiGSPatcher()
+            higs_mod.apply_higs(
+                mp_f,
+                w_higs=0.8,
+                eta=0.5,
+                start_percent=0.0,
+                end_percent=0.85,
+                fovea_strength=1.0,
+                fovea_spatial_weight=0.25,
+            )
+            fn = mp_f.post_cfg[0]
+
+            raw0 = torch.zeros(shape)
+            raw1 = torch.zeros(shape)
+            raw2 = torch.zeros(shape)
+            # Active left half (large step change + texture) vs quiet right half (small uniform texture)
+            if len(shape) == 4:
+                raw1[:, :, :, :8] = checker[:, :8] * 2.0
+                raw1[:, :, :, 8:] = checker[:, 8:] * 0.2
+                raw2[:, :, :, :8] = checker[:, :8] * 4.0
+                raw2[:, :, :, 8:] = checker[:, 8:] * 0.4
+            else:
+                raw1[:, :, :, :, :8] = checker[:, :8] * 2.0
+                raw1[:, :, :, :, 8:] = checker[:, 8:] * 0.2
+                raw2[:, :, :, :, :8] = checker[:, :8] * 4.0
+                raw2[:, :, :, :, 8:] = checker[:, 8:] * 0.4
+
+            seen = []
+            orig_mask = higs_mod.compute_fovea_mask
+
+            def _spy_higs(d_arg, prev_arg=None, **kw):
+                seen.append((d_arg.detach().clone(), None if prev_arg is None else prev_arg.detach().clone()))
+                return orig_mask(d_arg, prev_arg, **kw)
+
+            with mock.patch.object(higs_mod, "compute_fovea_mask", side_effect=_spy_higs):
+                fn({"denoised": raw0, "sigma": torch.tensor([1.0])})
+                out1 = fn({"denoised": raw1, "sigma": torch.tensor([0.5])})
+                out2 = fn({"denoised": raw2, "sigma": torch.tensor([0.3])})
+                # Past end_percent=0.85 (sigma=0.05 < end_sigma=0.15) -> untouched
+                out_late = fn({"denoised": raw2, "sigma": torch.tensor([0.05])})
+
+            self.assertTrue(torch.allclose(out_late, raw2))
+            self.assertFalse(torch.allclose(out1, raw1))
+            # Verify raw-tensor no-feedback: step 2 received raw1 (NOT out1) as prev_denoised
+            self.assertTrue(torch.allclose(seen[1][0], raw1))
+            self.assertTrue(torch.allclose(seen[2][1], raw1))
+            self.assertFalse(torch.allclose(seen[2][1], out1))
+
+            # Compare HiGS update ratio (|out2 - raw2| / |raw2|) on active left vs quiet right
+            upd = (out2 - raw2).abs()
+            if len(shape) == 4:
+                left_ratio = float(upd[:, :, :, :4].mean() / raw2[:, :, :, :4].abs().mean())
+                right_ratio = float(upd[:, :, :, 12:].mean() / raw2[:, :, :, 12:].abs().mean())
+            else:
+                left_ratio = float(upd[:, :, :, :, :4].mean() / raw2[:, :, :, :, :4].abs().mean())
+                right_ratio = float(upd[:, :, :, :, 12:].mean() / raw2[:, :, :, :, 12:].abs().mean())
+            self.assertGreater(left_ratio, right_ratio * 2.0)
+            self.assertGreater(right_ratio, 0.0)
 
 
 class _CFGCachePatcher:

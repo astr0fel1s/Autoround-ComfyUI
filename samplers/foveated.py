@@ -8,35 +8,11 @@ from comfy_api.latest import IO
 from .dmd2 import _is_flow_model
 
 try:
-    from ..guidance.higs import _gaussian_blur_2d
+    from ..guidance.higs import _gaussian_blur_2d, compute_fovea_mask
 except ImportError:
-    from guidance.higs import _gaussian_blur_2d
+    from guidance.higs import _gaussian_blur_2d, compute_fovea_mask
 
-
-def _compute_fovea_mask(
-    denoised: torch.Tensor,
-    prev_denoised: torch.Tensor,
-    blur_passes: int = 2,
-) -> torch.Tensor:
-    """Build smooth spatial focus mask M in [0, 1] from per-pixel latent velocity."""
-    vel = (denoised.float() - prev_denoised.float()).pow(2).mean(dim=1, keepdim=True).sqrt()
-    for _ in range(max(1, int(blur_passes))):
-        vel = _gaussian_blur_2d(vel)
-
-    b = vel.shape[0]
-    flat = vel.reshape(b, -1)
-    lo = flat.amin(dim=1, keepdim=True)
-    hi = torch.quantile(flat, 0.95, dim=1, keepdim=True) if flat.shape[1] > 1 else flat.amax(dim=1, keepdim=True)
-    span = hi - lo
-
-    view_shape = (b, 1) + (1,) * (vel.ndim - 2)
-    lo_v = lo.view(view_shape)
-    span_v = span.clamp(min=1e-8).view(view_shape)
-    m = ((vel - lo_v) / span_v).clamp(0.0, 1.0)
-    # Zero out flat/constant latents cleanly
-    valid = (span > 1e-8).to(vel.dtype).view(view_shape)
-    m = m * valid
-    return m * m * (3.0 - 2.0 * m)
+_compute_fovea_mask = compute_fovea_mask
 
 
 @torch.no_grad()
@@ -53,6 +29,7 @@ def sample_foveated_flow(
     fovea_eta: float = 0.45,
     multistep_order: float = 0.20,
     fovea_blur_passes: int = 2,
+    fovea_spatial_weight: float = 0.25,
 ):
     extra_args = {} if extra_args is None else extra_args
     if noise_sampler is None:
@@ -91,8 +68,13 @@ def sample_foveated_flow(
         cur_sigma_f = float(sigma_cur.item())
         s_norm = cur_sigma_f / sigma_max
 
-        if prev_denoised is not None:
-            m_cur = _compute_fovea_mask(denoised, prev_denoised, blur_passes=fovea_blur_passes)
+        if prev_denoised is not None or fovea_spatial_weight > 0.0:
+            m_cur = compute_fovea_mask(
+                denoised,
+                prev_denoised,
+                blur_passes=fovea_blur_passes,
+                spatial_weight=fovea_spatial_weight,
+            )
             fovea_ema = m_cur if fovea_ema is None else (0.65 * m_cur + 0.35 * fovea_ema)
 
         # Foveated high-frequency detail boost in mid-to-late steps (0.04 <= s_norm <= 0.78)
@@ -268,6 +250,14 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                                     step=1,
                                     tooltip="Spatial smoothing passes on the latent-velocity fovea mask.",
                                 ),
+                                IO.Float.Input(
+                                    "fovea_spatial_weight",
+                                    default=0.25,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.05,
+                                    tooltip="Blend weight of local spatial detail energy vs step-to-step velocity in the fovea mask (0.0 = pure velocity, 0.25 = recommended hybrid).",
+                                ),
                             ],
                         ),
                     ],
@@ -288,6 +278,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
         if preset_name in _NODE_PRESETS:
             eta, fovea_detail, fovea_eta, multistep_order = _NODE_PRESETS[preset_name]
             fovea_blur_passes = 2
+            fovea_spatial_weight = 0.25
         else:
             cfg = preset if isinstance(preset, dict) else {}
             eta = float(cfg.get("eta", 0.10))
@@ -295,6 +286,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
             fovea_eta = float(cfg.get("fovea_eta", 0.45))
             multistep_order = float(cfg.get("multistep_order", 0.25))
             fovea_blur_passes = int(cfg.get("fovea_blur_passes", 2))
+            fovea_spatial_weight = float(cfg.get("fovea_spatial_weight", 0.25))
 
         return IO.NodeOutput(
             comfy.samplers.KSAMPLER(
@@ -305,6 +297,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                     "fovea_eta": fovea_eta,
                     "multistep_order": multistep_order,
                     "fovea_blur_passes": fovea_blur_passes,
+                    "fovea_spatial_weight": fovea_spatial_weight,
                 },
             )
         )
