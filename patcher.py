@@ -5,6 +5,7 @@ import comfy.model_patcher
 import comfy.ops
 import comfy.utils
 from .backends.w8a8_hip import _apply_residual_torch, can_use_int8_lora_down, int8_lora_down
+from .backends import w4a16_triton as _w4_triton
 from .quirks import QKV_SPECS
 
 _QKV_BRANCH_MAP = {f".{fused}.weight": branches for fused, branches in QKV_SPECS}
@@ -190,6 +191,8 @@ class AutoRoundLinear(torch.nn.Module):
         return (self._merged_lora is not None) or bool(self.lokr_patches)
 
     def needs_prequant_bf16(self, M: int, is_cuda: bool = True) -> bool:
+        if _w4_triton._PROFILE_ACT_OUTLIERS and hasattr(self.qlinear, "qweight"):
+            return True
         if self.lokr_patches:
             return True
         if self._merged_lora is not None:
@@ -325,17 +328,28 @@ class AutoRoundLinear(torch.nn.Module):
                 ep = self._prepare_epilogue_args(x_bf16, x_int8.device, x_int8=x_int8, x_sc=x_sc)
                 if ep is not None:
                     lora_h, up_t, dora_sc = ep
+                    ep_kw = (
+                        {"x_bf16_for_profile": x_bf16}
+                        if (_w4_triton._PROFILE_ACT_OUTLIERS and x_bf16 is not None and hasattr(self.qlinear, "qweight"))
+                        else {}
+                    )
                     out, applied = self.qlinear.forward_prequant_with_epilogue(
                         x_int8, x_sc, orig_shape, out_dtype,
                         lora_h=lora_h, lora_up_t=up_t, dora_scale=dora_sc,
                         residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                        **ep_kw,
                     )
                     if applied:
                         return out
                     out = self._apply_runtime_adapters(out, x_bf16, x_int8=x_int8, x_sc=x_sc)
                     return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
 
-        out = self.qlinear.forward_prequant(x_int8, x_sc, orig_shape, out_dtype)
+        pq_kw = (
+            {"x_bf16_for_profile": x_bf16}
+            if (_w4_triton._PROFILE_ACT_OUTLIERS and x_bf16 is not None and hasattr(self.qlinear, "qweight"))
+            else {}
+        )
+        out = self.qlinear.forward_prequant(x_int8, x_sc, orig_shape, out_dtype, **pq_kw)
         out = self._apply_runtime_adapters(out, x_bf16, x_int8=x_int8, x_sc=x_sc)
         return _apply_residual_torch(out, residual, residual_scale, residual_inplace) if has_res else out
 

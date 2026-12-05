@@ -1493,5 +1493,216 @@ class TestCFGCache(unittest.TestCase):
         self.assertIsNone(w_hf._state["delta_prev"])
 
 
+class TestNimChat(unittest.TestCase):
+    def test_v3_dynamic_combo_schema_and_provider_presets(self):
+        import json
+        from unittest import mock
+        from comfy_api.latest import IO
+
+        nim_mod = importlib.import_module(f"{_PKG_NAME}.nim_chat")
+        self.assertTrue(issubclass(nim_mod.OpenAICompatChat, IO.ComfyNode))
+        self.assertFalse(hasattr(pkg, "WEB_DIRECTORY"))
+
+        info = nim_mod.OpenAICompatChat.GET_NODE_INFO_V1()
+        prov_spec = info["input"]["required"]["provider"]
+        self.assertEqual(prov_spec[0], "COMFY_DYNAMICCOMBO_V3")
+        opts = {opt["key"]: opt["inputs"]["required"] for opt in prov_spec[1]["options"]}
+        opts_opt = {opt["key"]: opt["inputs"].get("optional", {}) for opt in prov_spec[1]["options"]}
+
+        expected_providers = [
+            "NIM", "Groq", "OpenRouter", "AI Studio / Gemini",
+            "OpenCode Go", "Mistral", "Local", "Custom",
+        ]
+        self.assertEqual(list(opts.keys()), expected_providers)
+
+        # ONLY Local and Custom expose base_url; all input IDs are slug-unique across providers
+        seen_ids = set()
+        for pname in expected_providers:
+            slug = nim_mod.PROVIDER_PRESETS[pname]["slug"]
+            if pname in ("Local", "Custom"):
+                self.assertIn(f"{slug}_base_url", opts[pname])
+                self.assertEqual(opts[pname][f"{slug}_base_url"][1]["display_name"], "base_url")
+            else:
+                self.assertNotIn(f"{slug}_base_url", opts[pname])
+            for key in list(opts[pname].keys()) + list(opts_opt[pname].keys()):
+                self.assertNotIn(key, seen_ids)
+                seen_ids.add(key)
+
+        # Provider-specific reasoning widget names, defaults, and OpenRouter key default
+        self.assertEqual(opts["OpenRouter"]["openrouter_api_key_env"][1]["default"], "OPENROUTER_API_KEY")
+        self.assertEqual(opts["OpenRouter"]["openrouter_api_key_env"][1]["display_name"], "api_key_env")
+        self.assertEqual(opts["OpenRouter"]["openrouter_reasoning_effort"][1]["display_name"], "reasoning.effort")
+        self.assertIn("xhigh", opts["OpenRouter"]["openrouter_reasoning_effort"][1]["options"])
+        self.assertIn("gemini_thinking_level", opts["AI Studio / Gemini"])
+        self.assertEqual(opts["AI Studio / Gemini"]["gemini_thinking_level"][1]["display_name"], "thinking_level")
+        self.assertIn("mistral_prompt_mode", opts["Mistral"])
+        self.assertIn("local_api_key_env", opts_opt["Local"])
+
+        captured = []
+
+        class _FakeResp:
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=120):
+            captured.append((req.full_url, dict(req.header_items()), json.loads(req.data.decode("utf-8"))))
+            if req.full_url.endswith(":generateContent"):
+                return _FakeResp({
+                    "candidates": [{
+                        "content": {
+                            "parts": [
+                                {"text": "gem thought", "thought": True},
+                                {"text": "gem answer"},
+                            ]
+                        },
+                        "finishReason": "STOP",
+                    }]
+                })
+            if "mistral.ai" in req.full_url:
+                return _FakeResp({
+                    "choices": [{
+                        "message": {
+                            "content": [
+                                {"type": "thinking", "thinking": [{"type": "text", "text": "mistral trace"}]},
+                                {"type": "text", "text": "mistral answer"},
+                            ]
+                        }
+                    }]
+                })
+            return _FakeResp({"choices": [{"message": {"content": "<think>step1</think>final answer", "reasoning_content": ""}}]})
+
+        big_seed = 0x1_0000_0042  # > int32 max
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            for prov, preset in nim_mod.PROVIDER_PRESETS.items():
+                slug = preset["slug"]
+                env_name = preset["api_key_env"] or "CUSTOM_TEST_KEY"
+                prev_val = os.environ.get(env_name)
+                os.environ[env_name] = "test-secret"
+                try:
+                    prov_dict = {
+                        "provider": prov,
+                        f"{slug}_model": preset["model"] or "my-model",
+                        f"{slug}_api_key_env": "" if prov == "Local" else env_name,
+                    }
+                    if prov == "Local":
+                        prov_dict[f"{slug}_base_url"] = "http://localhost:8080/v1"
+                    elif prov == "Custom":
+                        prov_dict[f"{slug}_base_url"] = "https://example.com/openai"
+
+                    if prov == "OpenRouter":
+                        prov_dict[f"{slug}_reasoning_effort"] = "xhigh"
+                    elif prov == "AI Studio / Gemini":
+                        prov_dict[f"{slug}_thinking_level"] = "minimal"
+                    elif prov == "Mistral":
+                        prov_dict[f"{slug}_reasoning_effort"] = "high"
+                        prov_dict[f"{slug}_prompt_mode"] = "reasoning"
+                    else:
+                        prov_dict[f"{slug}_reasoning_effort"] = "high"
+
+                    out = nim_mod.OpenAICompatChat.execute(
+                        prompt="hi",
+                        system_prompt="sys",
+                        provider=prov_dict,
+                        temperature=0.7,
+                        top_p=0.9,
+                        max_tokens=512,
+                        seed=big_seed,
+                    )
+                    text, reasoning = out[0], out[1]
+                    if prov == "Mistral":
+                        self.assertEqual(text, "mistral answer")
+                        self.assertEqual(reasoning, "mistral trace")
+                    elif prov == "AI Studio / Gemini":
+                        self.assertEqual(text, "gem answer")
+                        self.assertEqual(reasoning, "gem thought")
+                    else:
+                        self.assertEqual(text, "final answer")
+                        self.assertEqual(reasoning, "step1")
+                finally:
+                    if prev_val is None:
+                        os.environ.pop(env_name, None)
+                    else:
+                        os.environ[env_name] = prev_val
+
+                url_sent, hdrs, payload = captured[-1]
+                hdrs_l = {k.lower(): v for k, v in hdrs.items()}
+                if prov == "Local":
+                    self.assertEqual(url_sent, "http://localhost:8080/v1/chat/completions")
+                    self.assertNotIn("authorization", hdrs_l)
+                elif prov == "Custom":
+                    self.assertEqual(url_sent, "https://example.com/openai/chat/completions")
+                    self.assertEqual(hdrs_l.get("authorization"), "Bearer test-secret")
+                elif prov == "AI Studio / Gemini":
+                    self.assertEqual(
+                        url_sent,
+                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                    )
+                    self.assertEqual(hdrs_l.get("x-goog-api-key"), "test-secret")
+                    self.assertNotIn("authorization", hdrs_l)
+                else:
+                    self.assertEqual(url_sent, preset["url"])
+                    self.assertEqual(hdrs_l.get("authorization"), "Bearer test-secret")
+
+                if prov == "Mistral":
+                    self.assertEqual(payload.get("random_seed"), 0x42)
+                    self.assertNotIn("seed", payload)
+                    self.assertEqual(payload.get("reasoning_effort"), "high")
+                    self.assertEqual(payload.get("prompt_mode"), "reasoning")
+                elif prov == "OpenRouter":
+                    self.assertEqual(payload.get("seed"), 0x42)
+                    self.assertEqual(payload.get("reasoning"), {"effort": "xhigh"})
+                    self.assertNotIn("reasoning_effort", payload)
+                elif prov == "AI Studio / Gemini":
+                    gcfg = payload.get("generationConfig", {})
+                    self.assertEqual(gcfg.get("seed"), 0x42)
+                    self.assertEqual(gcfg.get("topP"), 0.9)
+                    self.assertEqual(gcfg.get("maxOutputTokens"), 512)
+                    self.assertEqual(
+                        gcfg.get("thinkingConfig"),
+                        {"thinkingLevel": "MINIMAL", "includeThoughts": True},
+                    )
+                    self.assertEqual(payload.get("systemInstruction"), {"parts": [{"text": "sys"}]})
+                else:
+                    self.assertEqual(payload.get("seed"), 0x42)
+                    self.assertEqual(payload.get("reasoning_effort"), "high")
+
+            # Also verify Gemini thinking_level="none" and "default"
+            os.environ["GEMINI_API_KEY"] = "test-secret"
+            try:
+                for tl_val, expected_tcfg in [("none", {"thinkingBudget": 0}), ("default", None)]:
+                    nim_mod.OpenAICompatChat.execute(
+                        prompt="hi",
+                        system_prompt="",
+                        provider={
+                            "provider": "AI Studio / Gemini",
+                            "gemini_model": "models/gemini-4-hydrogen",
+                            "gemini_api_key_env": "GEMINI_API_KEY",
+                            "gemini_thinking_level": tl_val,
+                        },
+                        temperature=1.0,
+                        top_p=0.95,
+                        max_tokens=256,
+                        seed=7,
+                    )
+                    u_g, _, p_g = captured[-1]
+                    self.assertEqual(
+                        u_g,
+                        "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent",
+                    )
+                    self.assertEqual(p_g["generationConfig"].get("thinkingConfig"), expected_tcfg)
+            finally:
+                os.environ.pop("GEMINI_API_KEY", None)
+
+
 if __name__ == "__main__":
     unittest.main()

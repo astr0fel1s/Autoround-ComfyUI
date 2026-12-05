@@ -141,6 +141,7 @@ def load_autoround_base_model(model_path: str, model_name: str):
                 group_size=group_size,
                 bias=has_bias,
             )
+            qlinear._layer_name = name
             setattr(parent, attr, AutoRoundLinear(qlinear))
             w4_layers[name] = qlinear
             if qzeros_key not in sd:

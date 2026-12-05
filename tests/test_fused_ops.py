@@ -1288,6 +1288,225 @@ class TestFusedOps(unittest.TestCase):
             if os.path.exists(tmp_f.name):
                 os.remove(tmp_f.name)
 
+    def test_w4_to_w8_nk_fast_path_and_outlier_fallback(self):
+        torch.manual_seed(11)
+        dev = torch.device("cuda")
+        M, K, N = 2048, 256, 128
+        x = torch.randn((1, M, K), device=dev, dtype=torch.bfloat16) * 0.4
+
+        for sym_zp in (True, False):
+            for gs in (64, 128):
+                w4 = w4_mod.TritonW4A16Linear(K, N, group_size=gs, bias=True).to(dev)
+                w4.qweight.random_(-(2**31), 2**31 - 1)
+                if sym_zp:
+                    w4.qzeros.fill_(0x77777777)
+                else:
+                    w4.qzeros.random_(-(2**31), 2**31 - 1)
+                # Mix positive and negative scales to verify sign preservation
+                sc = (torch.rand_like(w4.scales) * 0.02 + 0.005)
+                sc[0, : N // 4] *= -1.0
+                w4.scales.copy_(sc)
+                w4.bias.normal_(0, 0.01)
+
+                ref = F.linear(x, w4.dequantize_weight(), w4.bias)
+                self.assertTrue(w4._is_w4_to_w8_safe(w4.scales))
+                got = w4(x)
+                self.assertGreater(
+                    F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(),
+                    0.999,
+                    f"W4->W8 mismatch for sym_zp={sym_zp}, gs={gs}",
+                )
+
+                # Compare against _ENABLE_W4_TO_W8=False fallback
+                prev_flag = w4_mod._ENABLE_W4_TO_W8
+                w4_mod._ENABLE_W4_TO_W8 = False
+                try:
+                    ref_fb = w4(x)
+                finally:
+                    w4_mod._ENABLE_W4_TO_W8 = prev_flag
+                self.assertGreater(
+                    F.cosine_similarity(ref_fb.float().flatten(), got.float().flatten(), dim=0).item(),
+                    0.999,
+                )
+
+        # LoRA + DoRA + in-place gated residual epilogue through W4->W8
+        w4_ep = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4_ep.qweight.random_(-(2**31), 2**31 - 1)
+        w4_ep.qzeros.fill_(0x77777777)
+        w4_ep.scales.copy_(torch.rand_like(w4_ep.scales) * 0.02 + 0.005)
+        w4_ep.bias.normal_(0, 0.01)
+        ar = patcher_mod.AutoRoundLinear(w4_ep).to(dev)
+        ar.patches = [
+            (torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.03,
+             torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.03,
+             16.0, 0.8)
+        ]
+        ar.dora_scales = [torch.rand((N,), device=dev, dtype=torch.float32) * 0.4 + 0.8]
+        ar.merge_patches(device=dev)
+
+        res = torch.randn((1, M, N), device=dev, dtype=torch.bfloat16) * 0.5
+        gate = torch.randn((1, 1, N), device=dev, dtype=torch.bfloat16) * 0.5
+        prev_flag = w4_mod._ENABLE_W4_TO_W8
+        w4_mod._ENABLE_W4_TO_W8 = False
+        try:
+            ref_ep = torch.addcmul(res, ar(x), gate)
+        finally:
+            w4_mod._ENABLE_W4_TO_W8 = prev_flag
+
+        res_inplace = res.clone()
+        res_ptr = res_inplace.data_ptr()
+        x_i8, x_sc = w8_mod.quantize_row_int8(x.reshape(M, K))
+        got_ep = ar.forward_prequant(
+            x_i8, x_sc, x.reshape(M, K), (1, M), torch.bfloat16,
+            residual=res_inplace, residual_scale=gate, residual_inplace=True,
+        )
+        self.assertEqual(got_ep.data_ptr(), res_ptr)
+        self.assertGreater(
+            F.cosine_similarity(ref_ep.float().flatten(), got_ep.float().flatten(), dim=0).item(),
+            0.999,
+        )
+
+        # Outlier fallback: >=2% of columns with >16x scale spike disables W4->W8 automatically
+        sc_out = w4_ep.scales.clone()
+        sc_out[0, : max(4, N // 10)] *= 100.0
+        w4_ep.scales.copy_(sc_out)
+        w4_ep.invalidate_caches()
+        self.assertIsNone(w4_ep._w4_to_w8_safe_cache)
+        self.assertFalse(w4_ep._is_w4_to_w8_safe(w4_ep.scales))
+        ref_out = F.linear(x, w4_ep.dequantize_weight(), w4_ep.bias)
+        got_out = w4_ep(x)
+        self.assertGreater(
+            F.cosine_similarity(ref_out.float().flatten(), got_out.float().flatten(), dim=0).item(),
+            0.9999,
+        )
+
+    def test_w4_scratch_reuse_hard_outlier_exclude_and_profiler(self):
+        torch.manual_seed(13)
+        dev = torch.device("cuda")
+
+        # 1. Grow-only scratch buffer reuse & release
+        w4_mod.clear_w8_scratch()
+        self.assertEqual(len(w4_mod._W8_SCRATCH), 0)
+        w_small, sc_small = w4_mod._get_w8_scratch(dev, 128, 256)
+        self.assertEqual(tuple(w_small.shape), (128, 256))
+        self.assertEqual(tuple(sc_small.shape), (128,))
+        ptr_small = w4_mod._W8_SCRATCH[dev].data_ptr()
+        sc_ptr_small = w4_mod._W8_SCALE_SCRATCH[dev].data_ptr()
+
+        w_big, sc_big = w4_mod._get_w8_scratch(dev, 512, 1024)
+        self.assertEqual(tuple(w_big.shape), (512, 1024))
+        self.assertEqual(tuple(sc_big.shape), (512,))
+        ptr_big = w4_mod._W8_SCRATCH[dev].data_ptr()
+        sc_ptr_big = w4_mod._W8_SCALE_SCRATCH[dev].data_ptr()
+        self.assertGreaterEqual(w4_mod._W8_SCRATCH[dev].numel(), 512 * 1024)
+
+        # Shrinking must reuse the exact same backing buffers without reallocation
+        w_shrunk, sc_shrunk = w4_mod._get_w8_scratch(dev, 256, 512)
+        self.assertEqual(tuple(w_shrunk.shape), (256, 512))
+        self.assertEqual(w4_mod._W8_SCRATCH[dev].data_ptr(), ptr_big)
+        self.assertEqual(w4_mod._W8_SCALE_SCRATCH[dev].data_ptr(), sc_ptr_big)
+        self.assertEqual(w_shrunk.data_ptr(), ptr_big)
+        self.assertEqual(sc_shrunk.data_ptr(), sc_ptr_big)
+        del w_small, sc_small, w_big, sc_big, w_shrunk, sc_shrunk
+
+        w4_mod.clear_w8_scratch()
+        self.assertEqual(len(w4_mod._W8_SCRATCH), 0)
+        self.assertEqual(len(w4_mod._W8_SCALE_SCRATCH), 0)
+
+        # 2. Sub-2% extreme outlier (1 / 128 = 0.78% < 2%, max_ratio > 64.0) triggers fallback
+        K, N = 256, 128
+        w4 = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.fill_(0x77777777)
+        w4.scales.copy_(torch.rand_like(w4.scales) * 0.02 + 0.005)
+        w4.bias.normal_(0, 0.01)
+        self.assertTrue(w4._is_w4_to_w8_safe(w4.scales))
+
+        sc_one = w4.scales.clone()
+        sc_one[0, 0] *= 100.0  # 1/128 = 0.78% < 2%, but ratio > 64.0
+        w4.scales.copy_(sc_one)
+        w4.invalidate_caches()
+        self.assertEqual(len(w4_mod._W8_SCRATCH), 0)
+        self.assertFalse(w4._is_w4_to_w8_safe(w4.scales))
+        self.assertGreater(w4._last_sc_max_ratio, 64.0)
+
+        x = torch.randn((2048, K), device=dev, dtype=torch.bfloat16) * 0.4
+        ref = F.linear(x, w4.dequantize_weight(), w4.bias)
+        got = w4(x)
+        self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.9999)
+
+        # Inference tensors (ComfyUI sampler runs under torch.inference_mode) do not track _version
+        with torch.inference_mode():
+            w4_inf = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+            w4_inf.qweight.random_(-(2**31), 2**31 - 1)
+            w4_inf.qzeros.fill_(0x77777777)
+            w4_inf.scales.copy_(torch.rand_like(w4_inf.scales) * 0.02 + 0.005)
+            w4_inf.bias.normal_(0, 0.01)
+            self.assertTrue(w4_inf.scales.is_inference())
+            x_inf = torch.randn((2048, K), device=dev, dtype=torch.bfloat16) * 0.4
+            got_inf = w4_inf(x_inf)
+            ref_inf = F.linear(x_inf, w4_inf.dequantize_weight(), w4_inf.bias)
+            self.assertGreater(F.cosine_similarity(ref_inf.float().flatten(), got_inf.float().flatten(), dim=0).item(), 0.999)
+
+        # 3. Exclude filter (AUTOROUND_W4_TO_W8_EXCLUDE) pins matching layers to exact W4A16
+        w4_ex = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4_ex.qweight.random_(-(2**31), 2**31 - 1)
+        w4_ex.qzeros.fill_(0x77777777)
+        w4_ex.scales.copy_(torch.rand_like(w4_ex.scales) * 0.02 + 0.005)
+        w4_ex.bias.normal_(0, 0.01)
+        w4_ex._layer_name = "layers.0.proj.ffn_down"
+
+        w4_keep = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4_keep.qweight.copy_(w4_ex.qweight)
+        w4_keep.qzeros.copy_(w4_ex.qzeros)
+        w4_keep.scales.copy_(w4_ex.scales)
+        w4_keep.bias.copy_(w4_ex.bias)
+        w4_keep._layer_name = "layers.0.proj.q"
+
+        prev_env = os.environ.get("AUTOROUND_W4_TO_W8_EXCLUDE")
+        os.environ["AUTOROUND_W4_TO_W8_EXCLUDE"] = "cross_attn, ffn_down"
+        try:
+            self.assertFalse(w4_ex.can_use_prequant(2048, True))
+            self.assertTrue(w4_keep.can_use_prequant(2048, True))
+            ref_ex = F.linear(x, w4_ex.dequantize_weight(), w4_ex.bias)
+            got_ex = w4_ex(x)
+            self.assertTrue(torch.allclose(ref_ex, got_ex, atol=5e-2, rtol=5e-2))
+        finally:
+            if prev_env is None:
+                os.environ.pop("AUTOROUND_W4_TO_W8_EXCLUDE", None)
+            else:
+                os.environ["AUTOROUND_W4_TO_W8_EXCLUDE"] = prev_env
+
+        # 4. Opt-in real-activation outlier & drift profiler
+        prof_mod = importlib.import_module(f"{_PKG_NAME}.benchmarks.profile_act_outliers")
+        dummy_dm = torch.nn.Module()
+        dummy_dm.block0 = torch.nn.Module()
+        dummy_dm.block0.mlp_up = w4_keep
+        w4_keep._layer_name = ""
+        prev_prof = w4_mod._PROFILE_ACT_OUTLIERS
+        try:
+            labeled = prof_mod.attach_profiler(dummy_dm, reset_stats=True)
+            self.assertEqual(labeled, 1)
+            self.assertEqual(w4_keep._layer_name, "block0.mlp_up")
+            x_out = x.clone()
+            x_out[0, 0] = 30.0
+            _ = w4_keep(x_out)
+            stats = w4_mod.get_act_outlier_stats()
+            self.assertIn("block0.mlp_up", stats)
+            st = stats["block0.mlp_up"]
+            self.assertEqual(st["calls"], 1)
+            self.assertGreater(st["crest_max"], 10.0)
+            self.assertGreater(st["cos_min"], 0.999)
+            summary = w4_mod.format_act_outlier_summary(top_n=5)
+            self.assertIn("Top by input crest factor", summary)
+            self.assertIn("Top by W4->W8 vs W4A16 rel_l2 drift", summary)
+            self.assertIn("block0.mlp_up", summary)
+        finally:
+            prof_mod.detach_profiler()
+            w4_mod._PROFILE_ACT_OUTLIERS = prev_prof
+            w4_mod.reset_act_outlier_profiler()
+            w4_mod.clear_w8_scratch()
+
 
 if __name__ == "__main__":
     unittest.main()

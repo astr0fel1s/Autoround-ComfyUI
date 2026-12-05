@@ -1645,6 +1645,16 @@ def rms_norm_channel_silu(
 
 def clear_fused_caches(diffusion_model):
     """Clear per-pass step caches and horizontal QKV fusion buffers on a diffusion model."""
+    from .w4a16_triton import (
+        _ACT_OUTLIER_STATS,
+        _PROFILE_ACT_OUTLIERS,
+        clear_w8_scratch,
+        print_act_outlier_summary,
+    )
+
+    clear_w8_scratch()
+    if _PROFILE_ACT_OUTLIERS and _ACT_OUTLIER_STATS:
+        print_act_outlier_summary()
     if diffusion_model is None:
         return
     for attr in ("_autoround_txt_cache", "_autoround_pos_kv_cache", "_autoround_ctx_cache"):

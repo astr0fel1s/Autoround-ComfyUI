@@ -623,8 +623,8 @@ class HipW8A8Linear(torch.nn.Module):
             return (w_bf * sc_bf.view(-1, 1)).contiguous()
         return (w_bf * sc_bf).contiguous()
 
+    @staticmethod
     def _forward_cuda_int8(
-        self,
         x_int8: torch.Tensor,
         x_sc: torch.Tensor,
         w: torch.Tensor,

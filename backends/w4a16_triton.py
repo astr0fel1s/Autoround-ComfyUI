@@ -1,6 +1,8 @@
+import atexit
 import inspect
 import os
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -17,6 +19,8 @@ _AUTOTUNE_KW = (
 try:
     from .w8a8_hip import (
         _FUSED_LORA_EPILOGUE,
+        _USE_TRITON_W8A8,
+        HipW8A8Linear,
         _apply_residual_torch,
         _prepare_residual_gate,
         _quant_row_int8_single_pass_kernel,
@@ -27,6 +31,8 @@ try:
 except ImportError:
     from backends.w8a8_hip import (
         _FUSED_LORA_EPILOGUE,
+        _USE_TRITON_W8A8,
+        HipW8A8Linear,
         _apply_residual_torch,
         _prepare_residual_gate,
         _quant_row_int8_single_pass_kernel,
@@ -43,6 +49,108 @@ _ENABLE_W4A8 = os.environ.get("AUTOROUND_W4A8", "1").strip().lower() not in (
     "no",
     "off",
 )
+
+_ENABLE_W4_TO_W8 = os.environ.get("AUTOROUND_W4_TO_W8", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+_PROFILE_ACT_OUTLIERS = os.environ.get("AUTOROUND_PROFILE_ACT_OUTLIERS", "0").strip().lower() not in (
+    "",
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+_W8_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_W8_SCALE_SCRATCH: dict[torch.device, torch.Tensor] = {}
+_ACT_OUTLIER_STATS: dict[str, dict] = {}
+
+
+def _get_w8_scratch(device: torch.device, N: int, K: int) -> tuple[torch.Tensor, torch.Tensor]:
+    need_w = N * K
+    buf = _W8_SCRATCH.get(device)
+    if buf is None or buf.numel() < need_w:
+        buf = torch.empty((need_w,), device=device, dtype=torch.int8)
+        _W8_SCRATCH[device] = buf
+    sc_buf = _W8_SCALE_SCRATCH.get(device)
+    if sc_buf is None or sc_buf.numel() < N:
+        sc_buf = torch.empty((N,), device=device, dtype=torch.float32)
+        _W8_SCALE_SCRATCH[device] = sc_buf
+    return buf[:need_w].view(N, K), sc_buf[:N]
+
+
+def clear_w8_scratch() -> None:
+    _W8_SCRATCH.clear()
+    _W8_SCALE_SCRATCH.clear()
+
+
+def _get_w4_to_w8_exclude_patterns() -> tuple[str, ...]:
+    raw = os.environ.get("AUTOROUND_W4_TO_W8_EXCLUDE", "")
+    if not raw:
+        return ()
+    return tuple(p.strip() for p in raw.split(",") if p.strip())
+
+
+def reset_act_outlier_profiler() -> None:
+    _ACT_OUTLIER_STATS.clear()
+
+
+def get_act_outlier_stats() -> dict[str, dict]:
+    return {k: dict(v) for k, v in _ACT_OUTLIER_STATS.items()}
+
+
+def format_act_outlier_summary(top_n: int = 20) -> str:
+    if not _ACT_OUTLIER_STATS:
+        return "[AutoRoundW4Profiler] No samples recorded."
+    rows = []
+    for name, s in _ACT_OUTLIER_STATS.items():
+        calls = max(1, int(s["calls"]))
+        rows.append((
+            name,
+            s["shape"],
+            calls,
+            s["crest_max"],
+            s["crest_p99_max"],
+            s["crest_p99_sum"] / calls,
+            s["rel_l2_max"],
+            s["cos_min"],
+            s["max_err_max"],
+            s.get("sc_max_ratio", 0.0),
+        ))
+
+    lines = [f"[AutoRoundW4Profiler] Recorded {len(rows)} layers (top {min(top_n, len(rows))}):"]
+    lines.append("  Top by input crest factor (max(|x|)/rms(x)):")
+    for r in sorted(rows, key=lambda t: t[3], reverse=True)[:top_n]:
+        lines.append(
+            f"    {r[0]:45s} {r[1]:12s} calls={r[2]:3d} crest_max={r[3]:6.2f} crest_p99_max={r[4]:6.2f} "
+            f"rel_l2={r[6]:.4f} cos_min={r[7]:.6f} max_err={r[8]:.4f} sc_ratio={r[9]:.1f}"
+        )
+    lines.append("  Top by W4->W8 vs W4A16 rel_l2 drift:")
+    for r in sorted(rows, key=lambda t: t[6], reverse=True)[:top_n]:
+        lines.append(
+            f"    {r[0]:45s} {r[1]:12s} calls={r[2]:3d} rel_l2={r[6]:.4f} cos_min={r[7]:.6f} "
+            f"max_err={r[8]:.4f} crest_max={r[3]:6.2f} sc_ratio={r[9]:.1f}"
+        )
+    return "\n".join(lines)
+
+
+def print_act_outlier_summary(top_n: int = 20) -> str:
+    summary = format_act_outlier_summary(top_n=top_n)
+    if _ACT_OUTLIER_STATS:
+        print(summary, flush=True)
+    return summary
+
+
+def _atexit_print_act_outliers() -> None:
+    if _PROFILE_ACT_OUTLIERS and _ACT_OUTLIER_STATS:
+        print_act_outlier_summary()
+
+
+atexit.register(_atexit_print_act_outliers)
 
 
 def _supports_waves_per_eu() -> bool:
@@ -453,6 +561,71 @@ def _dequant_w4_to_kn_kernel(
         )
 
 
+@triton.jit
+def _w4_to_w8_nk_kernel(
+    qw_ptr, qz_ptr, sc_ptr,
+    w8_ptr, wsc_ptr,
+    K, N, NUM_GROUPS,
+    stride_qwk, stride_qwn,
+    stride_qzg, stride_qzn,
+    stride_sg, stride_sn,
+    stride_w8n, stride_w8k,
+    GROUP_SIZE: tl.constexpr,
+    SYM_ZP: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < N
+
+    # Pass 1: find tight per-column upper bound across K-groups
+    col_max = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for g in range(0, NUM_GROUPS):
+        s = tl.abs(tl.load(sc_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32))
+        if SYM_ZP:
+            col_max = tl.maximum(col_max, 8.0 * s)
+        else:
+            qz = tl.load(qz_ptr + g * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+            zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+            max_q = tl.maximum(zp.to(tl.float32), (15 - zp).to(tl.float32))
+            col_max = tl.maximum(col_max, max_q * s)
+
+    w_sc = tl.maximum(col_max / 127.0, 1e-8)
+    inv_w_sc = 1.0 / w_sc
+    tl.store(wsc_ptr + offs_n, w_sc, mask=n_mask)
+
+    # Pass 2: unpack W4 -> INT8 and transpose 32xBLOCK_N tiles into coalesced (N, K) layout
+    shifts = (tl.arange(0, 8) * 4)[None, :, None]
+    offs_p4 = tl.arange(0, 4)
+    offs_k32 = tl.arange(0, 32)
+    CHUNKS_PER_GROUP: tl.constexpr = GROUP_SIZE // 32
+
+    for g in range(0, NUM_GROUPS):
+        s = tl.load(sc_ptr + g * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
+        ratio = s * inv_w_sc
+        if not SYM_ZP:
+            qz = tl.load(qz_ptr + g * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+            zp = ((((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF).to(tl.float32)
+
+        for c in tl.static_range(CHUNKS_PER_GROUP):
+            p_idx = g * (GROUP_SIZE // 8) + c * 4 + offs_p4
+            qw = tl.load(qw_ptr + p_idx[:, None] * stride_qwk + offs_n[None, :] * stride_qwn, mask=n_mask[None, :], other=0)
+            w_int = ((qw[:, None, :] >> shifts) & 0xF).reshape(32, BLOCK_N).to(tl.float32)
+            if SYM_ZP:
+                w_scaled = (w_int - 8.0) * ratio[None, :]
+            else:
+                w_scaled = (w_int - zp[None, :]) * ratio[None, :]
+            w_r = tl.where(w_scaled >= 0.0, w_scaled + 0.5, w_scaled - 0.5).to(tl.int32)
+            w_i8 = tl.minimum(tl.maximum(w_r, -127), 127).to(tl.int8)
+            w_i8_nk = tl.trans(w_i8)
+            cur_k = g * GROUP_SIZE + c * 32 + offs_k32
+            tl.store(
+                w8_ptr + offs_n[:, None] * stride_w8n + cur_k[None, :] * stride_w8k,
+                w_i8_nk,
+                mask=n_mask[:, None],
+            )
+
+
 class TritonW4A16Linear(torch.nn.Module):
     """Autotuned Triton W4A16 linear layer (+ hybrid W4A8 / dequant+rocBLAS) compatible with AutoRound."""
 
@@ -469,6 +642,11 @@ class TritonW4A16Linear(torch.nn.Module):
         self.out_features = out_features
         self.group_size = group_size
         self._sym_zp_cache = None
+        self._w4_to_w8_safe_cache = None
+        self._last_sc_max_ratio = 0.0
+        self._layer_name = ""
+        self.force_w4a16 = False
+        self.disable_w4_to_w8 = False
         if empty_init:
             self.register_buffer("qweight", None)
             self.register_buffer("qzeros", None)
@@ -485,6 +663,59 @@ class TritonW4A16Linear(torch.nn.Module):
 
     def invalidate_caches(self):
         self._sym_zp_cache = None
+        self._w4_to_w8_safe_cache = None
+        clear_w8_scratch()
+
+    def _is_excluded_from_w4_to_w8(self) -> bool:
+        if self.force_w4a16:
+            return True
+        if not self._layer_name:
+            return False
+        for pat in _get_w4_to_w8_exclude_patterns():
+            if pat in self._layer_name:
+                return True
+        return False
+
+    def _is_w4_to_w8_safe(self, sc: torch.Tensor) -> bool:
+        key = (sc.data_ptr(), -1 if sc.is_inference() else sc._version)
+        if self._w4_to_w8_safe_cache is not None and self._w4_to_w8_safe_cache[0] == key:
+            return self._w4_to_w8_safe_cache[1]
+        if sc.shape[0] <= 1:
+            safe = True
+            self._last_sc_max_ratio = 1.0
+        else:
+            sc_abs = sc.float().abs()
+            col_max = sc_abs.max(dim=0).values
+            if sc.shape[0] <= 2:
+                col_ref = sc_abs.min(dim=0).values.clamp(min=1e-8)
+            else:
+                col_ref = sc_abs.median(dim=0).values.clamp(min=1e-8)
+            ratios = col_max / col_ref
+            outlier_frac = (ratios > 16.0).float().mean().item()
+            max_ratio = float(ratios.max().item())
+            self._last_sc_max_ratio = max_ratio
+            safe = bool((outlier_frac < 0.02) and (max_ratio <= 64.0))
+        self._w4_to_w8_safe_cache = (key, safe)
+        return safe
+
+    def _dequant_w4_to_w8_nk(self, qw: torch.Tensor, qz: torch.Tensor, sc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        K, N = self.in_features, self.out_features
+        w8, wsc = _get_w8_scratch(qw.device, N, K)
+        num_groups = K // self.group_size
+        block_n = 64
+        _w4_to_w8_nk_kernel[(triton.cdiv(N, block_n),)](
+            qw, qz, sc, w8, wsc,
+            K, N, num_groups,
+            qw.stride(0), qw.stride(1),
+            qz.stride(0), qz.stride(1),
+            sc.stride(0), sc.stride(1),
+            w8.stride(0), w8.stride(1),
+            GROUP_SIZE=self.group_size,
+            SYM_ZP=self._is_sym_zp(qz),
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return w8, wsc
 
     def _is_sym_zp(self, qz: torch.Tensor) -> bool:
         if qz is None:
@@ -560,8 +791,66 @@ class TritonW4A16Linear(torch.nn.Module):
             x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype,
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+            x_bf16_for_profile=x_2d if _PROFILE_ACT_OUTLIERS else None,
         )
         return out.reshape(*orig_shape[:-1], N)
+
+    def _record_act_outlier_sample(
+        self,
+        x_bf16: torch.Tensor,
+        y_fast: torch.Tensor,
+        qw: torch.Tensor,
+        qz: torch.Tensor,
+        sc: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        if x_bf16 is None or x_bf16.numel() == 0:
+            return
+        with torch.no_grad():
+            x_f = x_bf16.detach().float().reshape(-1, self.in_features)
+            rms = x_f.pow(2).mean(dim=-1).sqrt().clamp(min=1e-8)
+            crest = x_f.abs().amax(dim=-1) / rms
+            crest_max = float(crest.max().item())
+            crest_p99 = float(torch.quantile(crest, 0.99).item()) if crest.numel() > 1 else crest_max
+
+            w_ref = self._dequant_kn(qw, qz, sc)
+            x_bf = x_bf16.detach().reshape(-1, self.in_features)
+            if x_bf.dtype != torch.bfloat16:
+                x_bf = x_bf.to(torch.bfloat16)
+            y_ref = torch.matmul(x_bf, w_ref)
+            if bias is not None:
+                y_ref = y_ref + bias.to(device=y_ref.device, dtype=y_ref.dtype)
+
+            y_ref_f = y_ref.float()
+            y_fast_f = y_fast.detach().float().reshape(-1, self.out_features)
+            diff = y_fast_f - y_ref_f
+            cos = float(F.cosine_similarity(y_ref_f.flatten(), y_fast_f.flatten(), dim=0).item())
+            rel_l2 = float((diff.norm() / y_ref_f.norm().clamp(min=1e-8)).item())
+            max_err = float(diff.abs().max().item())
+
+            key = self._layer_name or f"w4_{self.in_features}x{self.out_features}_{id(self):x}"
+            entry = _ACT_OUTLIER_STATS.get(key)
+            if entry is None:
+                _ACT_OUTLIER_STATS[key] = {
+                    "shape": f"{self.in_features}x{self.out_features}",
+                    "calls": 1,
+                    "crest_max": crest_max,
+                    "crest_p99_max": crest_p99,
+                    "crest_p99_sum": crest_p99,
+                    "cos_min": cos,
+                    "rel_l2_max": rel_l2,
+                    "max_err_max": max_err,
+                    "sc_max_ratio": float(self._last_sc_max_ratio),
+                }
+            else:
+                entry["calls"] += 1
+                entry["crest_max"] = max(entry["crest_max"], crest_max)
+                entry["crest_p99_max"] = max(entry["crest_p99_max"], crest_p99)
+                entry["crest_p99_sum"] += crest_p99
+                entry["cos_min"] = min(entry["cos_min"], cos)
+                entry["rel_l2_max"] = max(entry["rel_l2_max"], rel_l2)
+                entry["max_err_max"] = max(entry["max_err_max"], max_err)
+                entry["sc_max_ratio"] = max(entry["sc_max_ratio"], float(self._last_sc_max_ratio))
 
     def _launch_w4a8_gemm(
         self,
@@ -582,8 +871,42 @@ class TritonW4A16Linear(torch.nn.Module):
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
+        x_bf16_for_profile: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dev = x_int8.device
+        if (
+            _ENABLE_W4_TO_W8
+            and _USE_TRITON_W8A8
+            and not self.disable_w4_to_w8
+            and not self._is_excluded_from_w4_to_w8()
+            and (M >= 2048)
+            and (self.group_size >= 32)
+            and (self.group_size % 32 == 0)
+            and (K % self.group_size == 0)
+            and self._is_w4_to_w8_safe(sc)
+        ):
+            w8, wsc = self._dequant_w4_to_w8_nk(qw, qz, sc)
+            out = HipW8A8Linear._forward_cuda_int8(
+                x_int8, x_sc, w8, wsc, bias, M, N, K, M, out_dtype,
+                lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+                residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+            )
+            if out is not None:
+                if _PROFILE_ACT_OUTLIERS and x_bf16_for_profile is not None:
+                    has_ep = (
+                        (lora_h is not None and lora_up_t is not None)
+                        or dora_scale is not None
+                        or (residual is not None and residual_scale is not None)
+                    )
+                    y_prof = (
+                        HipW8A8Linear._forward_cuda_int8(x_int8, x_sc, w8, wsc, bias, M, N, K, M, out_dtype)
+                        if has_ep
+                        else out
+                    )
+                    if y_prof is not None:
+                        self._record_act_outlier_sample(x_bf16_for_profile, y_prof, qw, qz, sc, bias)
+                return out
+
         has_residual = residual is not None and residual_scale is not None
         res_info = (
             _prepare_residual_gate(residual, residual_scale, M, N, dev, out_dtype, residual_inplace)
@@ -717,6 +1040,8 @@ class TritonW4A16Linear(torch.nn.Module):
         return w_bf16.t().contiguous()
 
     def can_use_prequant(self, M: int, is_cuda: bool = True) -> bool:
+        if self._is_excluded_from_w4_to_w8():
+            return False
         K, N = self.in_features, self.out_features
         return (
             _ENABLE_W4A8
@@ -747,11 +1072,12 @@ class TritonW4A16Linear(torch.nn.Module):
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
+        x_bf16_for_profile: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, bool]:
         M = x_sc.shape[0]
         R = lora_h.shape[1] if lora_h is not None else 0
         if not self.can_fuse_epilogue(M, R, x_int8.is_cuda):
-            return self.forward_prequant(x_int8, x_sc, orig_shape, out_dtype), False
+            return self.forward_prequant(x_int8, x_sc, orig_shape, out_dtype, x_bf16_for_profile=x_bf16_for_profile), False
         K, N = self.in_features, self.out_features
         dev = x_int8.device
         if self.qweight.device != dev:
@@ -766,6 +1092,7 @@ class TritonW4A16Linear(torch.nn.Module):
             x_int8, x_sc, qw, qz, sc, bias, M, N, K, eff_dtype,
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+            x_bf16_for_profile=x_bf16_for_profile,
         )
         return out.reshape(*orig_shape, N), True
 
@@ -812,6 +1139,7 @@ class TritonW4A16Linear(torch.nn.Module):
         x_sc: torch.Tensor,
         orig_shape,
         out_dtype: torch.dtype,
+        x_bf16_for_profile: torch.Tensor | None = None,
     ) -> torch.Tensor:
         M = x_sc.shape[0]
         K, N = self.in_features, self.out_features
@@ -824,7 +1152,10 @@ class TritonW4A16Linear(torch.nn.Module):
         else:
             qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
 
-        out = self._launch_w4a8_gemm(x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype)
+        out = self._launch_w4a8_gemm(
+            x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype,
+            x_bf16_for_profile=x_bf16_for_profile,
+        )
         return out.reshape(*orig_shape, N)
 
     def forward_situ(self, x: torch.Tensor) -> torch.Tensor:
@@ -845,8 +1176,11 @@ class TritonW4A16Linear(torch.nn.Module):
 
         if self.can_use_prequant(M, x_2d.is_cuda):
             from .fused_ops import situ_quant_int8
-            x_int8, x_sc, _ = situ_quant_int8(x_2d, return_bf16=False, M_pad=None)
-            return self.forward_prequant(x_int8, x_sc, orig_shape[:-1], out_dtype)
+            x_int8, x_sc, x_bf = situ_quant_int8(x_2d, return_bf16=_PROFILE_ACT_OUTLIERS, M_pad=None)
+            return self.forward_prequant(
+                x_int8, x_sc, orig_shape[:-1], out_dtype,
+                x_bf16_for_profile=x_bf if _PROFILE_ACT_OUTLIERS else None,
+            )
 
         hidden, gate = x_2d.chunk(2, dim=-1)
         act = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
@@ -890,7 +1224,8 @@ class TritonW4A16Linear(torch.nn.Module):
             return self._forward_splitk(x_2d, qw, qz, sc, bias, orig_shape, out_dtype)
 
         if (
-            _ENABLE_W4A8
+            not self._is_excluded_from_w4_to_w8()
+            and _ENABLE_W4A8
             and M >= 1024
             and (K % 8 == 0)
             and (N % 8 == 0)

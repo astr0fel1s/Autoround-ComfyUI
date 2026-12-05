@@ -60,6 +60,7 @@ def _patch_autoround_clip_linears(model) -> int:
             bias=(mod_bias is not None),
             empty_init=True,
         )
+        qlinear._layer_name = name
         qlinear.register_buffer("qweight", qw.detach())
         qlinear.register_buffer("qzeros", qz.detach())
         qlinear.register_buffer("scales", (sc if sc.dtype == torch.bfloat16 else sc.to(torch.bfloat16)).detach())
