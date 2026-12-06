@@ -1422,13 +1422,14 @@ class TestSamplersAndNoise(unittest.TestCase):
             self.assertEqual(opts[k], {})
         self.assertEqual(
             set(opts["custom"].keys()),
-            {"eta", "fovea_detail", "fovea_eta", "multistep_order", "fovea_blur_passes", "fovea_spatial_weight"},
+            {"eta", "fovea_detail", "fovea_eta", "multistep_order", "fovea_blur_passes", "fovea_spatial_weight", "fovea_attn_weight"},
         )
 
         out_ode = fov_mod.SamplerFoveatedFlow.execute({"preset": "ode"})
         self.assertEqual(out_ode[0].extra_options["eta"], 0.0)
         self.assertEqual(out_ode[0].extra_options["fovea_detail"], 0.25)
         self.assertEqual(out_ode[0].extra_options["fovea_spatial_weight"], 0.25)
+        self.assertEqual(out_ode[0].extra_options["fovea_attn_weight"], 0.0)
 
         out_custom = fov_mod.SamplerFoveatedFlow.execute({
             "preset": "custom",
@@ -1667,6 +1668,248 @@ class TestSamplersAndNoise(unittest.TestCase):
                 right_ratio = float(upd[:, :, :, :, 12:].mean() / raw2[:, :, :, :, 12:].abs().mean())
             self.assertGreater(left_ratio, right_ratio * 2.0)
             self.assertGreater(right_ratio, 0.0)
+
+    def test_attn_saliency_fovea_hooks_cfg_reshape_cleanup_and_fallback(self):
+        fov_mod = importlib.import_module(f"{_PKG_NAME}.samplers.foveated")
+
+        # 1. Anima 4D & 5D mid-block discovery, token-to-latent reshape, normal + exception cleanup, 0 extra NFE
+        class _MiniAnimaDM(torch.nn.Module):
+            def __init__(self, fail_on_call=None):
+                super().__init__()
+                self.patch_spatial = 2
+                self.patch_temporal = 1
+                self.model_sampling = comfy.model_sampling.CONST()
+                self.nfe = 0
+                self.fail_on_call = fail_on_call
+                self.blocks = torch.nn.ModuleList([
+                    torch.nn.Module() for _ in range(3)
+                ])
+                for blk in self.blocks:
+                    blk.self_attn = torch.nn.Identity()
+                    blk.cross_attn = torch.nn.Identity()
+
+            def forward(self, x, t, context=None, transformer_options=None, **kw):
+                self.nfe += 1
+                if self.fail_on_call is not None and self.nfe >= self.fail_on_call:
+                    raise RuntimeError("boom")
+                b = x.shape[0]
+                is_5d = x.ndim == 5
+                t_g = x.shape[2] if is_5d else 1
+                h_g, w_g = x.shape[-2] // 2, x.shape[-1] // 2
+                tok = torch.zeros((b, t_g * h_g * w_g, 16), device=x.device, dtype=torch.float32)
+                # Make left half high-norm salient tokens
+                tok_grid = tok.view(b, t_g, h_g, w_g, 16)
+                tok_grid[:, :, :, : w_g // 2, :] = 3.0
+                _ = self.blocks[1].cross_attn(tok)
+                return 0.5 * x
+
+        for shape in ((1, 4, 16, 16), (1, 4, 2, 12, 12)):
+            dm = _MiniAnimaDM()
+            sigmas = torch.tensor([1.0, 0.7, 0.4, 0.0])
+            out = fov_mod.sample_foveated_flow(
+                dm,
+                torch.randn(shape),
+                sigmas,
+                eta=0.0,
+                fovea_detail=0.25,
+                fovea_attn_weight=0.35,
+                disable=True,
+            )
+            self.assertEqual(dm.nfe, 3)  # 0 extra NFE
+            self.assertFalse(torch.isnan(out).any())
+            self.assertEqual(len(dm.blocks[1].cross_attn._forward_hooks), 0)
+            self.assertEqual(len(dm._forward_pre_hooks), 0)
+
+        # Exception cleanup inside sample_foveated_flow
+        dm_fail = _MiniAnimaDM(fail_on_call=2)
+        with self.assertRaises(RuntimeError):
+            fov_mod.sample_foveated_flow(
+                dm_fail,
+                torch.randn((1, 4, 16, 16)),
+                torch.tensor([1.0, 0.7, 0.4, 0.0]),
+                fovea_attn_weight=0.35,
+                disable=True,
+            )
+        self.assertEqual(len(dm_fail.blocks[1].cross_attn._forward_hooks), 0)
+        self.assertEqual(len(dm_fail._forward_pre_hooks), 0)
+
+        # 2. MOSS [img, txt] + Krea2 [txt, img] token slicing & NAG short-sequence rejection
+        class _MiniMossDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_size = 1
+                self.text_embedder = SimpleNamespace()
+                self.rope = lambda *a, **kw: None
+                self.shared_block_modulation = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
+                for lyr in self.layers:
+                    lyr.proj = torch.nn.ModuleDict({"o": torch.nn.Identity()})
+
+            def forward(self, x, t, context=None, transformer_options=None, **kw):
+                b, _, h, w = x.shape
+                img_len = h * w
+                txt_len = context.shape[1]
+                # Full [img, txt] sequence (left half salient) vs NAG short txt_neg sequence
+                seq = torch.zeros((b, img_len + txt_len, 8))
+                seq[:, :img_len, :].view(b, h, w, 8)[:, :, : w // 2, :] = 4.0
+                seq[:, img_len:, :] = 99.0  # text tokens must be sliced out!
+                _ = self.layers[1].proj["o"](seq)
+                _ = self.layers[1].proj["o"](torch.ones((b, txt_len, 8)) * 50.0)
+                return x
+
+        dm_moss = _MiniMossDM()
+        with higs_mod.AttnSaliencyScope.from_model(dm_moss) as sc_moss:
+            sc_moss.begin_step()
+            dm_moss(torch.zeros((1, 4, 8, 8)), torch.tensor([1.0]), context=torch.zeros((1, 5, 8)))
+            sal_moss = sc_moss.pop_saliency((1, 4, 8, 8))
+            self.assertIsNotNone(sal_moss)
+            self.assertEqual(sal_moss.shape, (1, 1, 8, 8))
+            self.assertGreater(float(sal_moss[:, :, :, :4].mean()), float(sal_moss[:, :, :, 4:].mean()) + 2.0)
+        self.assertEqual(len(dm_moss.layers[1].proj["o"]._forward_hooks), 0)
+
+        class _MiniKrea2DM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch = 2
+                self.txtfusion = SimpleNamespace()
+                self.txtmlp = SimpleNamespace()
+                self._unpack_context = lambda c: c
+                self.pe_embedder = SimpleNamespace()
+                self.blocks = torch.nn.ModuleList([torch.nn.Module() for _ in range(3)])
+                for blk in self.blocks:
+                    blk.attn = SimpleNamespace(wo=torch.nn.Identity())
+
+            def forward(self, x, t, context=None, transformer_options=None, **kw):
+                b, _, h, w = x.shape
+                h_g, w_g = h // 2, w // 2
+                img_len = h_g * w_g
+                txt_len = context.shape[1]
+                seq = torch.zeros((b, txt_len + img_len, 8))
+                seq[:, :txt_len, :] = 99.0
+                seq[:, txt_len:, :].view(b, h_g, w_g, 8)[:, :, : w_g // 2, :] = 5.0
+                _ = self.blocks[1].attn.wo(seq)
+                _ = self.blocks[1].attn.wo(torch.ones((b, txt_len, 8)) * 50.0)
+                return x
+
+        dm_krea = _MiniKrea2DM()
+        with higs_mod.AttnSaliencyScope.from_model(dm_krea) as sc_krea:
+            sc_krea.begin_step()
+            dm_krea(torch.zeros((1, 4, 16, 16)), torch.tensor([1.0]), context=torch.zeros((1, 6, 8)))
+            sal_krea = sc_krea.pop_saliency((1, 4, 16, 16))
+            self.assertIsNotNone(sal_krea)
+            self.assertEqual(sal_krea.shape, (1, 1, 16, 16))
+            self.assertGreater(float(sal_krea[:, :, :, :8].mean()), float(sal_krea[:, :, :, 8:].mean()) + 2.0)
+        self.assertEqual(len(dm_krea.blocks[1].attn.wo._forward_hooks), 0)
+
+        # 3. Conditional-only CFG capture (split & batched [uncond, cond])
+        dm_cfg = _MiniAnimaDM()
+        with higs_mod.AttnSaliencyScope.from_model(dm_cfg) as sc_cfg:
+            # Split uncond pass -> ignored
+            sc_cfg.begin_step()
+            dm_cfg(torch.zeros((1, 4, 8, 8)), torch.tensor([1.0]), transformer_options={"cond_or_uncond": [1]})
+            self.assertIsNone(sc_cfg.pop_saliency((1, 4, 8, 8)))
+
+            # Batched [uncond, cond] pass -> extracts only cond slice (index 1)
+            sc_cfg.begin_step()
+            x_batched = torch.zeros((2, 4, 8, 8))
+            tok_b = torch.zeros((2, 16, 8))
+            tok_b[0] = 100.0  # uncond noise
+            tok_b[1].view(4, 4, 8)[:, :2, :] = 6.0  # cond left half salient
+            dm_cfg._forward_pre_hooks[next(iter(dm_cfg._forward_pre_hooks))](
+                dm_cfg, (x_batched, torch.tensor([1.0])), {"transformer_options": {"cond_or_uncond": [1, 0]}}
+            )
+            dm_cfg.blocks[1].cross_attn(tok_b)
+            sal_b = sc_cfg.pop_saliency((1, 4, 8, 8))
+            self.assertIsNotNone(sal_b)
+            self.assertEqual(sal_b.shape, (1, 1, 8, 8))
+            self.assertLess(float(sal_b.max()), 50.0)  # uncond (~282) was excluded
+            self.assertLess(float(sal_b[:, :, :, 6:].mean()), 0.01)
+            self.assertGreater(float(sal_b[:, :, :, :2].mean()), 10.0)
+
+        # 4. HiGS APPLY_MODEL wrapper cleanup + 0 extra NFE + unknown architecture graceful fallback
+        class _MiniPatcher:
+            def __init__(self, dm_obj):
+                self.model = SimpleNamespace(
+                    model_sampling=comfy.model_sampling.ModelSamplingDiscreteFlow(),
+                    diffusion_model=dm_obj,
+                )
+                self.wrappers = {}
+                self.callbacks = {}
+                self.post_cfg = []
+                self.disable_cfg1_flags = []
+
+            def get_model_object(self, name):
+                return getattr(self.model, name)
+
+            def set_model_sampler_post_cfg_function(self, fn, disable_cfg1_optimization=False):
+                self.post_cfg.append(fn)
+                self.disable_cfg1_flags.append(disable_cfg1_optimization)
+
+            def add_callback_with_key(self, ctype, key, fn):
+                self.callbacks.setdefault(ctype, {}).setdefault(key, []).append(fn)
+
+            def add_wrapper_with_key(self, wtype, key, fn):
+                self.wrappers.setdefault(wtype, {}).setdefault(key, []).append(fn)
+
+        dm_higs = _MiniAnimaDM()
+        mp_h = _MiniPatcher(dm_higs)
+        higs_mod.apply_higs(
+            mp_h,
+            w_higs=0.4,
+            eta=0.5,
+            start_percent=0.0,
+            end_percent=0.85,
+            fovea_strength=0.8,
+            fovea_attn_weight=0.3,
+        )
+        self.assertEqual(mp_h.disable_cfg1_flags, [False])
+        app_w = mp_h.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL]["autoround_higs_attn"][0]
+        x_h = torch.zeros((1, 4, 16, 16))
+        app_w(
+            lambda xx, tt, cc, ctx, ctrl, to, **kw: dm_higs(xx, tt, context=ctx, transformer_options=to),
+            x_h,
+            torch.tensor([1.0]),
+            None,
+            torch.zeros((1, 4, 8)),
+            None,
+            {"cond_or_uncond": [0]},
+        )
+        self.assertEqual(dm_higs.nfe, 1)
+        self.assertEqual(len(dm_higs.blocks[1].cross_attn._forward_hooks), 0)
+
+        with self.assertRaises(RuntimeError):
+            app_w(
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("wrapper boom")),
+                x_h,
+                torch.tensor([1.0]),
+                None,
+                torch.zeros((1, 4, 8)),
+                None,
+                {"cond_or_uncond": [0]},
+            )
+        self.assertEqual(len(dm_higs.blocks[1].cross_attn._forward_hooks), 0)
+
+        # Unknown architecture fallback (no crash, 0 extra NFE)
+        class _UnknownDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model_sampling = comfy.model_sampling.CONST()
+
+            def forward(self, x, t, **kw):
+                return 0.5 * x
+
+        dm_unk = _UnknownDM()
+        out_unk = fov_mod.sample_foveated_flow(
+            dm_unk,
+            torch.randn((1, 4, 16, 16)),
+            torch.tensor([1.0, 0.5, 0.0]),
+            fovea_attn_weight=0.4,
+            disable=True,
+        )
+        self.assertFalse(torch.isnan(out_unk).any())
+        mp_unk = _MiniPatcher(dm_unk)
+        higs_mod.apply_higs(mp_unk, w_higs=0.4, fovea_strength=0.8, fovea_attn_weight=0.4)
+        self.assertEqual(mp_unk.wrappers, {})
 
 
 class _CFGCachePatcher:

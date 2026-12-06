@@ -8,9 +8,9 @@ from comfy_api.latest import IO
 from .dmd2 import _is_flow_model
 
 try:
-    from ..guidance.higs import _gaussian_blur_2d, compute_fovea_mask
+    from ..guidance.higs import AttnSaliencyScope, _gaussian_blur_2d, compute_fovea_mask
 except ImportError:
-    from guidance.higs import _gaussian_blur_2d, compute_fovea_mask
+    from guidance.higs import AttnSaliencyScope, _gaussian_blur_2d, compute_fovea_mask
 
 _compute_fovea_mask = compute_fovea_mask
 
@@ -30,6 +30,7 @@ def sample_foveated_flow(
     multistep_order: float = 0.20,
     fovea_blur_passes: int = 2,
     fovea_spatial_weight: float = 0.25,
+    fovea_attn_weight: float = 0.0,
 ):
     extra_args = {} if extra_args is None else extra_args
     if noise_sampler is None:
@@ -46,100 +47,114 @@ def sample_foveated_flow(
     prev_denoised = None
     prev_sigma = None
     fovea_ema = None
+    saliency_scope = AttnSaliencyScope.from_model(model) if fovea_attn_weight > 0.0 else None
 
-    for i in trange(len(sigmas) - 1, disable=disable):
-        sigma_cur = sigmas[i]
-        sigma_next = sigmas[i + 1]
+    try:
+        if saliency_scope is not None:
+            saliency_scope.attach()
 
-        if sigma_cur <= 0:
-            continue
+        for i in trange(len(sigmas) - 1, disable=disable):
+            sigma_cur = sigmas[i]
+            sigma_next = sigmas[i + 1]
 
-        denoised = model(x, sigma_cur * s_in, **extra_args)
+            if sigma_cur <= 0:
+                continue
 
-        if callback is not None:
-            callback({
-                "x": x,
-                "i": i,
-                "sigma": sigma_cur,
-                "sigma_hat": sigma_cur,
-                "denoised": denoised,
-            })
+            if saliency_scope is not None:
+                saliency_scope.begin_step()
 
-        cur_sigma_f = float(sigma_cur.item())
-        s_norm = cur_sigma_f / sigma_max
+            denoised = model(x, sigma_cur * s_in, **extra_args)
+            attn_sal = saliency_scope.pop_saliency(denoised.shape) if saliency_scope is not None else None
 
-        if prev_denoised is not None or fovea_spatial_weight > 0.0:
-            m_cur = compute_fovea_mask(
-                denoised,
-                prev_denoised,
-                blur_passes=fovea_blur_passes,
-                spatial_weight=fovea_spatial_weight,
-            )
-            fovea_ema = m_cur if fovea_ema is None else (0.65 * m_cur + 0.35 * fovea_ema)
+            if callback is not None:
+                callback({
+                    "x": x,
+                    "i": i,
+                    "sigma": sigma_cur,
+                    "sigma_hat": sigma_cur,
+                    "denoised": denoised,
+                })
 
-        # Foveated high-frequency detail boost in mid-to-late steps (0.04 <= s_norm <= 0.78)
-        denoised_eff = denoised
-        if fovea_detail > 0.0 and fovea_ema is not None and (0.04 <= s_norm <= 0.78):
-            d_f32 = denoised.float()
-            d_high = d_f32 - _gaussian_blur_2d(d_f32)
-            env = math.sin(math.pi * (s_norm - 0.04) / 0.74)
-            boost = (fovea_detail * env) * fovea_ema * d_high
-            # APG-style per-sample L2 norm clamp (max 12% of denoised norm)
-            b_norm = torch.linalg.vector_norm(boost.flatten(1), dim=1, keepdim=True)
-            d_norm = torch.linalg.vector_norm(d_f32.flatten(1), dim=1, keepdim=True)
-            limit = 0.12 * d_norm
-            scale = (limit / b_norm.clamp(min=1e-8)).clamp(max=1.0)
-            boost = boost * scale.view(-1, *([1] * (boost.ndim - 1)))
-            denoised_eff = (d_f32 + boost).to(denoised.dtype)
+            cur_sigma_f = float(sigma_cur.item())
+            s_norm = cur_sigma_f / sigma_max
 
-        if sigma_next <= 0:
-            x = denoised_eff
+            if prev_denoised is not None or fovea_spatial_weight > 0.0 or (fovea_attn_weight > 0.0 and attn_sal is not None):
+                m_cur = compute_fovea_mask(
+                    denoised,
+                    prev_denoised,
+                    blur_passes=fovea_blur_passes,
+                    spatial_weight=fovea_spatial_weight,
+                    attn_saliency=attn_sal,
+                    attn_weight=fovea_attn_weight,
+                )
+                fovea_ema = m_cur if fovea_ema is None else (0.65 * m_cur + 0.35 * fovea_ema)
+
+            # Foveated high-frequency detail boost in mid-to-late steps (0.04 <= s_norm <= 0.78)
+            denoised_eff = denoised
+            if fovea_detail > 0.0 and fovea_ema is not None and (0.04 <= s_norm <= 0.78):
+                d_f32 = denoised.float()
+                d_high = d_f32 - _gaussian_blur_2d(d_f32)
+                env = math.sin(math.pi * (s_norm - 0.04) / 0.74)
+                boost = (fovea_detail * env) * fovea_ema * d_high
+                # APG-style per-sample L2 norm clamp (max 12% of denoised norm)
+                b_norm = torch.linalg.vector_norm(boost.flatten(1), dim=1, keepdim=True)
+                d_norm = torch.linalg.vector_norm(d_f32.flatten(1), dim=1, keepdim=True)
+                limit = 0.12 * d_norm
+                scale = (limit / b_norm.clamp(min=1e-8)).clamp(max=1.0)
+                boost = boost * scale.view(-1, *([1] * (boost.ndim - 1)))
+                denoised_eff = (d_f32 + boost).to(denoised.dtype)
+
+            if sigma_next <= 0:
+                x = denoised_eff
+                prev_denoised = denoised.detach()
+                prev_sigma = cur_sigma_f
+                continue
+
+            # Damped 2nd-order multistep correction on step prediction
+            if multistep_order > 0.0 and prev_denoised is not None and prev_sigma is not None:
+                r = max(0.0, min(1.0, (cur_sigma_f - float(sigma_next.item())) / max(prev_sigma - cur_sigma_f, 1e-6)))
+                d_step = (
+                    denoised_eff.float() + (0.5 * multistep_order * r) * (denoised_eff.float() - prev_denoised.float())
+                ).to(denoised.dtype)
+            else:
+                d_step = denoised_eff
+
+            if is_flow:
+                eps_hat = (x - (1.0 - sigma_cur) * d_step) / sigma_cur
+            else:
+                eps_hat = (x - d_step) / sigma_cur
+
+            next_norm = float(sigma_next.item()) / sigma_max
+            if (len(sigmas) >= 4 and i >= len(sigmas) - 3) or next_norm <= 0.10:
+                base_eta = 0.0
+            else:
+                base_eta = eta * min(1.0, (next_norm - 0.10) / 0.25)
+
+            if base_eta <= 0.0:
+                eps_mix = eps_hat
+            elif fovea_eta > 0.0 and fovea_ema is not None:
+                eta_map = (base_eta * ((1.0 - 0.5 * fovea_eta) + fovea_eta * fovea_ema)).clamp(0.0, 0.95).to(eps_hat.dtype)
+                noise = noise_sampler(sigma_cur, sigma_next)
+                eps_mix = torch.sqrt((1.0 - eta_map * eta_map).clamp(min=0.0)) * eps_hat + eta_map * noise
+            elif base_eta >= 1.0:
+                eps_mix = noise_sampler(sigma_cur, sigma_next)
+            else:
+                eps_mix = (
+                    math.sqrt(max(0.0, 1.0 - base_eta * base_eta)) * eps_hat
+                    + base_eta * noise_sampler(sigma_cur, sigma_next)
+                )
+
+            if is_flow:
+                x = (1.0 - sigma_next) * d_step + sigma_next * eps_mix
+            else:
+                x = d_step + sigma_next * eps_mix
+
+            # Keep raw denoised for next step's velocity/multistep history
             prev_denoised = denoised.detach()
             prev_sigma = cur_sigma_f
-            continue
-
-        # Damped 2nd-order multistep correction on step prediction
-        if multistep_order > 0.0 and prev_denoised is not None and prev_sigma is not None:
-            r = max(0.0, min(1.0, (cur_sigma_f - float(sigma_next.item())) / max(prev_sigma - cur_sigma_f, 1e-6)))
-            d_step = (
-                denoised_eff.float() + (0.5 * multistep_order * r) * (denoised_eff.float() - prev_denoised.float())
-            ).to(denoised.dtype)
-        else:
-            d_step = denoised_eff
-
-        if is_flow:
-            eps_hat = (x - (1.0 - sigma_cur) * d_step) / sigma_cur
-        else:
-            eps_hat = (x - d_step) / sigma_cur
-
-        next_norm = float(sigma_next.item()) / sigma_max
-        if (len(sigmas) >= 4 and i >= len(sigmas) - 3) or next_norm <= 0.10:
-            base_eta = 0.0
-        else:
-            base_eta = eta * min(1.0, (next_norm - 0.10) / 0.25)
-
-        if base_eta <= 0.0:
-            eps_mix = eps_hat
-        elif fovea_eta > 0.0 and fovea_ema is not None:
-            eta_map = (base_eta * ((1.0 - 0.5 * fovea_eta) + fovea_eta * fovea_ema)).clamp(0.0, 0.95).to(eps_hat.dtype)
-            noise = noise_sampler(sigma_cur, sigma_next)
-            eps_mix = torch.sqrt((1.0 - eta_map * eta_map).clamp(min=0.0)) * eps_hat + eta_map * noise
-        elif base_eta >= 1.0:
-            eps_mix = noise_sampler(sigma_cur, sigma_next)
-        else:
-            eps_mix = (
-                math.sqrt(max(0.0, 1.0 - base_eta * base_eta)) * eps_hat
-                + base_eta * noise_sampler(sigma_cur, sigma_next)
-            )
-
-        if is_flow:
-            x = (1.0 - sigma_next) * d_step + sigma_next * eps_mix
-        else:
-            x = d_step + sigma_next * eps_mix
-
-        # Keep raw denoised for next step's velocity/multistep history
-        prev_denoised = denoised.detach()
-        prev_sigma = cur_sigma_f
+    finally:
+        if saliency_scope is not None:
+            saliency_scope.detach()
 
     return x
 
@@ -258,6 +273,14 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                                     step=0.05,
                                     tooltip="Blend weight of local spatial detail energy vs step-to-step velocity in the fovea mask (0.0 = pure velocity, 0.25 = recommended hybrid).",
                                 ),
+                                IO.Float.Input(
+                                    "fovea_attn_weight",
+                                    default=0.0,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.05,
+                                    tooltip="Optional 0-NFE mid-block attention-saliency blend for Anima/MOSS/Krea2 (0.0 = off; try 0.20-0.30).",
+                                ),
                             ],
                         ),
                     ],
@@ -279,6 +302,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
             eta, fovea_detail, fovea_eta, multistep_order = _NODE_PRESETS[preset_name]
             fovea_blur_passes = 2
             fovea_spatial_weight = 0.25
+            fovea_attn_weight = 0.0
         else:
             cfg = preset if isinstance(preset, dict) else {}
             eta = float(cfg.get("eta", 0.10))
@@ -287,6 +311,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
             multistep_order = float(cfg.get("multistep_order", 0.25))
             fovea_blur_passes = int(cfg.get("fovea_blur_passes", 2))
             fovea_spatial_weight = float(cfg.get("fovea_spatial_weight", 0.25))
+            fovea_attn_weight = float(cfg.get("fovea_attn_weight", 0.0))
 
         return IO.NodeOutput(
             comfy.samplers.KSAMPLER(
@@ -298,6 +323,7 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                     "multistep_order": multistep_order,
                     "fovea_blur_passes": fovea_blur_passes,
                     "fovea_spatial_weight": fovea_spatial_weight,
+                    "fovea_attn_weight": fovea_attn_weight,
                 },
             )
         )

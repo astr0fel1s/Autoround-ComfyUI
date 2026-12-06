@@ -52,31 +52,307 @@ def _normalize_spatial_energy(energy: torch.Tensor, blur_passes: int = 2) -> tor
     return m * valid
 
 
+def discover_attn_saliency_target(dm) -> dict | None:
+    """Locate a single mid-block attention output module for zero-NFE saliency capture."""
+    if dm is None:
+        return None
+
+    blocks = getattr(dm, "blocks", None)
+    if blocks is not None and len(blocks) > 0:
+        mid = blocks[len(blocks) // 2]
+        # Krea2 MMDiT (check before Anima since both expose .blocks)
+        if (
+            hasattr(dm, "txtfusion")
+            and hasattr(dm, "txtmlp")
+            and hasattr(dm, "_unpack_context")
+            and hasattr(dm, "pe_embedder")
+        ):
+            attn = getattr(mid, "attn", None)
+            wo = getattr(attn, "wo", None) if attn is not None else None
+            if wo is not None and hasattr(wo, "register_forward_hook"):
+                return {
+                    "arch": "krea2",
+                    "module": wo,
+                    "patch_spatial": max(1, int(getattr(dm, "patch", 2))),
+                    "patch_temporal": 1,
+                }
+
+        # Anima / Cosmos DiT
+        ca = getattr(mid, "cross_attn", None)
+        sa = getattr(mid, "self_attn", None)
+        if ca is not None and sa is not None and hasattr(ca, "register_forward_hook"):
+            return {
+                "arch": "anima",
+                "module": ca,
+                "patch_spatial": max(1, int(getattr(dm, "patch_spatial", 2))),
+                "patch_temporal": max(1, int(getattr(dm, "patch_temporal", 1))),
+            }
+
+    # MOSS Image DiT
+    layers = getattr(dm, "layers", None)
+    if (
+        layers is not None
+        and len(layers) > 0
+        and hasattr(dm, "text_embedder")
+        and hasattr(dm, "rope")
+        and hasattr(dm, "shared_block_modulation")
+    ):
+        mid = layers[len(layers) // 2]
+        proj = getattr(mid, "proj", None)
+        o_mod = proj["o"] if (proj is not None and "o" in proj) else None
+        if o_mod is not None and hasattr(o_mod, "register_forward_hook"):
+            return {
+                "arch": "moss",
+                "module": o_mod,
+                "patch_spatial": max(1, int(getattr(dm, "patch_size", 1))),
+                "patch_temporal": 1,
+            }
+
+    return None
+
+
+def _resolve_diffusion_model(obj):
+    """Safely unwrap ComfyUI model/guider/patcher wrappers to find a supported diffusion_model."""
+    seen = set()
+    queue = [obj]
+    for _ in range(16):
+        if not queue:
+            break
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if discover_attn_saliency_target(cur) is not None:
+            return cur
+        for attr in ("diffusion_model", "inner_model", "model_patcher", "model"):
+            nxt = getattr(cur, attr, None)
+            if nxt is not None and id(nxt) not in seen:
+                queue.append(nxt)
+    return None
+
+
+class AttnSaliencyScope:
+    """Scoped, leak-free mid-block attention output norm hook (0 extra NFE, cond-only)."""
+
+    def __init__(
+        self,
+        dm,
+        target_info: dict | None,
+        fixed_cond_or_uncond=None,
+        fixed_latent_shape=None,
+        fixed_txt_len: int | None = None,
+    ):
+        self.dm = dm
+        self.target_info = target_info
+        self._fixed_cou = list(fixed_cond_or_uncond) if fixed_cond_or_uncond is not None else None
+        self._fixed_shape = tuple(fixed_latent_shape) if fixed_latent_shape is not None else None
+        self._fixed_txt_len = fixed_txt_len
+        self._pre_handle = None
+        self._attn_handle = None
+        self._latest = None
+        self._step_state = {
+            "latent_shape": self._fixed_shape,
+            "txt_len": 0 if fixed_txt_len is None else int(fixed_txt_len),
+            "cond_or_uncond": [0] if self._fixed_cou is None else self._fixed_cou,
+        }
+
+    @classmethod
+    def from_model(cls, model):
+        dm = _resolve_diffusion_model(model)
+        if dm is None:
+            return None
+        target = discover_attn_saliency_target(dm)
+        if target is None:
+            return None
+        return cls(dm, target)
+
+    def begin_step(self):
+        self._latest = None
+        if self._fixed_shape is None:
+            self._step_state["latent_shape"] = None
+            self._step_state["txt_len"] = 0
+            self._step_state["cond_or_uncond"] = [0]
+
+    def pop_saliency(self, expected_shape=None) -> torch.Tensor | None:
+        sal = self._latest
+        self._latest = None
+        if sal is None:
+            return None
+        if expected_shape is not None:
+            exp_spatial = tuple(expected_shape[2:])
+            if sal.shape[0] != expected_shape[0] or tuple(sal.shape[2:]) != exp_spatial:
+                return None
+        return sal
+
+    def attach(self):
+        if self.dm is None or self.target_info is None:
+            return self
+        if self._fixed_shape is None and hasattr(self.dm, "register_forward_pre_hook"):
+            def _pre_hook(_mod, args, kwargs):
+                x = kwargs.get("x", args[0] if len(args) > 0 else None)
+                if isinstance(x, torch.Tensor) and x.ndim in (4, 5):
+                    self._step_state["latent_shape"] = tuple(x.shape)
+                ctx = kwargs.get("context", kwargs.get("c_crossattn", None))
+                if ctx is None and len(args) > 2:
+                    ctx = args[2]
+                if isinstance(ctx, torch.Tensor) and ctx.ndim >= 2:
+                    self._step_state["txt_len"] = int(ctx.shape[1])
+                to = kwargs.get("transformer_options", None)
+                if isinstance(to, dict) and "cond_or_uncond" in to:
+                    self._step_state["cond_or_uncond"] = list(to["cond_or_uncond"])
+                else:
+                    self._step_state["cond_or_uncond"] = [0]
+                return None
+
+            self._pre_handle = self.dm.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+
+        def _attn_hook(_mod, _inp, output):
+            cou = self._step_state["cond_or_uncond"]
+            if 0 not in cou:
+                return
+            lshape = self._step_state["latent_shape"]
+            if lshape is None or len(lshape) not in (4, 5):
+                return
+            out = output[0] if isinstance(output, (tuple, list)) else output
+            if not isinstance(out, torch.Tensor) or out.ndim not in (3, 5):
+                return
+
+            p_s = self.target_info["patch_spatial"]
+            p_t = self.target_info["patch_temporal"]
+            is_5d = len(lshape) == 5
+            t_in = lshape[2] if is_5d else 1
+            h_in, w_in = lshape[-2], lshape[-1]
+            t_g = (t_in + p_t - 1) // p_t if is_5d else 1
+            h_g = (h_in + p_s - 1) // p_s
+            w_g = (w_in + p_s - 1) // p_s
+            img_len = t_g * h_g * w_g
+            if img_len <= 0:
+                return
+
+            if out.ndim == 5:
+                out_seq = out.reshape(out.shape[0], -1, out.shape[-1])
+            else:
+                out_seq = out
+
+            arch = self.target_info["arch"]
+            txt_len = self._step_state["txt_len"]
+            seq_len = out_seq.shape[1]
+            if arch == "anima":
+                if seq_len != img_len:
+                    return
+                img_tokens = out_seq
+            elif arch == "moss":
+                if seq_len < img_len + txt_len:
+                    return
+                img_tokens = out_seq[:, :img_len, :]
+            elif arch == "krea2":
+                if txt_len + img_len > seq_len:
+                    return
+                img_tokens = out_seq[:, txt_len : txt_len + img_len, :]
+            else:
+                return
+
+            # Extract only the conditional chunk when CFG batches [uncond, cond] together
+            if len(cou) > 1 and img_tokens.shape[0] % len(cou) == 0:
+                chunk = img_tokens.shape[0] // len(cou)
+                c_idx = cou.index(0)
+                img_tokens = img_tokens[c_idx * chunk : (c_idx + 1) * chunk]
+
+            norms = torch.linalg.vector_norm(img_tokens.detach().float(), dim=-1)
+            b_cond = norms.shape[0]
+            if is_5d:
+                grid = norms.view(b_cond, 1, t_g, h_g, w_g)
+                if t_g == t_in:
+                    flat = grid.permute(0, 2, 1, 3, 4).reshape(b_cond * t_in, 1, h_g, w_g)
+                    if (h_g, w_g) != (h_in, w_in):
+                        flat = F.interpolate(flat, size=(h_in, w_in), mode="bilinear", align_corners=False)
+                    sal = flat.reshape(b_cond, t_in, 1, h_in, w_in).permute(0, 2, 1, 3, 4)
+                else:
+                    sal = F.interpolate(grid, size=(t_in, h_in, w_in), mode="trilinear", align_corners=False)
+            else:
+                grid = norms.view(b_cond, 1, h_g, w_g)
+                sal = (
+                    F.interpolate(grid, size=(h_in, w_in), mode="bilinear", align_corners=False)
+                    if (h_g, w_g) != (h_in, w_in)
+                    else grid
+                )
+            self._latest = sal.detach()
+
+        self._attn_handle = self.target_info["module"].register_forward_hook(_attn_hook)
+        return self
+
+    def detach(self):
+        if self._attn_handle is not None:
+            self._attn_handle.remove()
+            self._attn_handle = None
+        if self._pre_handle is not None:
+            self._pre_handle.remove()
+            self._pre_handle = None
+
+    def __enter__(self):
+        return self.attach()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.detach()
+        return False
+
+
 def compute_fovea_mask(
     denoised: torch.Tensor,
     prev_denoised: torch.Tensor | None = None,
     blur_passes: int = 2,
     spatial_weight: float = 0.25,
+    attn_saliency: torch.Tensor | None = None,
+    attn_weight: float = 0.0,
 ) -> torch.Tensor:
     """Build smooth hybrid spatial focus mask M in [0, 1] from raw denoised latents (4D/5D)."""
     d_f32 = denoised.float()
     sw = max(0.0, min(1.0, float(spatial_weight)))
+    aw = max(0.0, min(1.0, float(attn_weight)))
 
     m_spatial = None
     if sw > 0.0:
         d_hp = d_f32 - _gaussian_blur_2d(d_f32)
         m_spatial = _normalize_spatial_energy(d_hp.abs().mean(dim=1, keepdim=True), blur_passes=blur_passes)
 
+    m_attn = None
+    expected_spatial = (d_f32.shape[0], 1) + tuple(d_f32.shape[2:])
+    if aw > 0.0 and isinstance(attn_saliency, torch.Tensor) and tuple(attn_saliency.shape) == expected_spatial:
+        m_attn = _normalize_spatial_energy(
+            attn_saliency.to(device=d_f32.device, dtype=torch.float32),
+            blur_passes=blur_passes,
+        )
+    else:
+        aw = 0.0
+
     if prev_denoised is None:
-        if m_spatial is None:
-            return torch.zeros((d_f32.shape[0], 1) + d_f32.shape[2:], device=d_f32.device, dtype=torch.float32)
-        # Damp step-0 spatial mask so noisy initial latents are never over-boosted
-        m = min(sw, 0.35) * m_spatial
+        w_aux = (sw if m_spatial is not None else 0.0) + (aw if m_attn is not None else 0.0)
+        if w_aux <= 0.0:
+            return torch.zeros(expected_spatial, device=d_f32.device, dtype=torch.float32)
+        aux = 0.0
+        if m_spatial is not None:
+            aux = aux + sw * m_spatial
+        if m_attn is not None:
+            aux = aux + aw * m_attn
+        # Damp step-0 spatial/attn mask so noisy initial latents are never over-boosted
+        m = min(w_aux, 0.35) * (aux / w_aux)
         return m * m * (3.0 - 2.0 * m)
 
     vel = (d_f32 - prev_denoised.float()).pow(2).mean(dim=1, keepdim=True).sqrt()
     m_vel = _normalize_spatial_energy(vel, blur_passes=blur_passes)
-    m = m_vel if m_spatial is None else ((1.0 - sw) * m_vel + sw * m_spatial)
+    w_aux = (sw if m_spatial is not None else 0.0) + (aw if m_attn is not None else 0.0)
+    if w_aux <= 0.0:
+        m = m_vel
+    else:
+        aux = 0.0
+        if m_spatial is not None:
+            aux = aux + sw * m_spatial
+        if m_attn is not None:
+            aux = aux + aw * m_attn
+        if w_aux <= 1.0:
+            m = (1.0 - w_aux) * m_vel + aux
+        else:
+            m = aux / w_aux
     return m * m * (3.0 - 2.0 * m)
 
 
@@ -93,6 +369,7 @@ def apply_higs(
     fovea_strength: float = 0.0,
     fovea_spatial_weight: float = 0.25,
     fovea_blur_passes: int = 2,
+    fovea_attn_weight: float = 0.0,
 ) -> None:
     ms = model_patcher.get_model_object("model_sampling")
     sigma_max = max(float(ms.sigma_max), 1e-6)
@@ -104,12 +381,54 @@ def apply_higs(
         "last_sigma": None,
         "prev_denoised": None,
         "fovea_ema": None,
+        "step_attn_saliency": None,
+        "stop_attn": False,
     }
+
+    dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+    attn_target = (
+        discover_attn_saliency_target(dm)
+        if (fovea_strength > 0.0 and fovea_attn_weight > 0.0)
+        else None
+    )
+
+    if attn_target is not None and hasattr(model_patcher, "add_wrapper_with_key"):
+        def _apply_model_attn_wrapper(
+            executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kwargs
+        ):
+            to = transformer_options if isinstance(transformer_options, dict) else {}
+            cou = list(to.get("cond_or_uncond", [0]))
+            if 0 not in cou or state["stop_attn"]:
+                return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
+
+            txt_len = (
+                int(c_crossattn.shape[1])
+                if isinstance(c_crossattn, torch.Tensor) and c_crossattn.ndim >= 2
+                else 0
+            )
+            with AttnSaliencyScope(
+                dm,
+                attn_target,
+                fixed_cond_or_uncond=cou,
+                fixed_latent_shape=tuple(x.shape),
+                fixed_txt_len=txt_len,
+            ) as scope:
+                res = executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
+                state["step_attn_saliency"] = scope.pop_saliency(x.shape)
+                return res
+
+        model_patcher.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.APPLY_MODEL,
+            "autoround_higs_attn",
+            _apply_model_attn_wrapper,
+        )
 
     def _post_cfg(args):
         denoised = args["denoised"]
         sigma = args["sigma"]
         cur_sigma = float(sigma.reshape(-1)[0].item())
+        attn_sal = state["step_attn_saliency"]
+        state["step_attn_saliency"] = None
 
         # Reset automatically on new Pass / resolution change / higher sigma
         is_new_run = (
@@ -123,12 +442,15 @@ def apply_higs(
             state["ema"] = raw_f32
             state["prev_denoised"] = raw_f32
             state["last_sigma"] = cur_sigma
+            state["stop_attn"] = cur_sigma < end_sigma - 1e-5
             state["fovea_ema"] = (
                 compute_fovea_mask(
                     denoised,
                     None,
                     blur_passes=fovea_blur_passes,
                     spatial_weight=fovea_spatial_weight,
+                    attn_saliency=attn_sal,
+                    attn_weight=fovea_attn_weight,
                 )
                 if fovea_strength > 0.0
                 else None
@@ -137,6 +459,7 @@ def apply_higs(
 
         prev_ema = state["ema"]
         out = denoised
+        state["stop_attn"] = cur_sigma < end_sigma - 1e-5
 
         if fovea_strength > 0.0 and cur_sigma < state["last_sigma"] - 1e-6 and cur_sigma >= end_sigma - 1e-5:
             m_cur = compute_fovea_mask(
@@ -144,6 +467,8 @@ def apply_higs(
                 state["prev_denoised"],
                 blur_passes=fovea_blur_passes,
                 spatial_weight=fovea_spatial_weight,
+                attn_saliency=attn_sal,
+                attn_weight=fovea_attn_weight,
             )
             state["fovea_ema"] = m_cur if state["fovea_ema"] is None else (0.65 * m_cur + 0.35 * state["fovea_ema"])
 
@@ -197,6 +522,8 @@ def apply_higs(
         state["last_sigma"] = None
         state["prev_denoised"] = None
         state["fovea_ema"] = None
+        state["step_attn_saliency"] = None
+        state["stop_attn"] = False
 
     # disable_cfg1_optimization=False keeps cfg=1.0 fast (no uncond pass!)
     model_patcher.set_model_sampler_post_cfg_function(_post_cfg, disable_cfg1_optimization=False)
@@ -308,6 +635,16 @@ class AutoRoundHiGS:
                         "tooltip": "Blend of local spatial detail energy vs step-to-step velocity in the Foveated HiGS mask.",
                     },
                 ),
+                "fovea_attn_weight": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Optional 0-NFE mid-block attention-saliency blend for Anima/MOSS/Krea2 (0.0 = off; try 0.20-0.30 with fovea_strength > 0).",
+                    },
+                ),
             },
         }
 
@@ -327,6 +664,7 @@ class AutoRoundHiGS:
         max_norm_ratio=0.0,
         fovea_strength=0.0,
         fovea_spatial_weight=0.25,
+        fovea_attn_weight=0.0,
     ):
         if w_higs == 0.0 or start_percent >= end_percent or (w_low_mult == 0.0 and w_high_mult == 0.0):
             return (model,)
@@ -343,6 +681,7 @@ class AutoRoundHiGS:
             max_norm_ratio=max_norm_ratio,
             fovea_strength=fovea_strength,
             fovea_spatial_weight=fovea_spatial_weight,
+            fovea_attn_weight=fovea_attn_weight,
         )
         return (m,)
 
