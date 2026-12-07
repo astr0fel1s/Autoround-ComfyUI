@@ -1850,6 +1850,8 @@ def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, ou
             HAS_LORA=False,
             HAS_DORA=(dora_ep is not None),
             HAS_RESIDUAL=False,
+            EVEN_K=(K % q_ql.group_size == 0),
+            EVEN_N=((3 * N) % 128 == 0),
             BLOCK_R=16,
         )
         dora_applied_in_epilogue = dora_ep is not None

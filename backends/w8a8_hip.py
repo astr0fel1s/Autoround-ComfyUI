@@ -462,21 +462,58 @@ def _prune_w8a8_configs(configs, named_args, **kwargs):
     return pruned or configs
 
 
+def _supports_waves_per_eu() -> bool:
+    if getattr(torch.version, "hip", None) is None:
+        return False
+    try:
+        from triton.backends.amd.compiler import HIPOptions
+        return "waves_per_eu" in getattr(HIPOptions, "__dataclass_fields__", {})
+    except Exception:
+        return False
+
+
+def _build_w8a8_configs():
+    use_wpe = _supports_waves_per_eu()
+    base = [
+        (16, 64, 128, 4, 4, 1, [0, 2]),
+        (16, 128, 64, 4, 4, 1, [0, 2]),
+        (16, 64, 256, 4, 4, 1, [0, 2]),
+        (32, 128, 64, 4, 4, 1, [0, 2]),
+        (32, 64, 128, 4, 4, 1, [0, 2]),
+        (64, 64, 128, 4, 4, 1, [0, 2]),
+        (64, 64, 128, 8, 4, 2, [0, 2]),
+        (64, 128, 64, 4, 4, 1, [0, 2]),
+        (64, 128, 128, 4, 4, 1, [0, 2]),
+        (64, 128, 128, 8, 4, 2, [0, 2]),
+        (128, 64, 64, 4, 4, 1, [0, 2]),
+        (128, 64, 128, 8, 4, 1, [0, 2]),
+        (128, 128, 64, 8, 8, 1, [0, 2]),
+    ]
+    configs = []
+    for bm, bn, bk, gsm, nw, ns, wpes in base:
+        if use_wpe:
+            for wpe in wpes:
+                configs.append(
+                    triton.Config(
+                        {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_SIZE_M": gsm, "waves_per_eu": wpe},
+                        num_warps=nw,
+                        num_stages=ns,
+                    )
+                )
+        else:
+            configs.append(
+                triton.Config(
+                    {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_SIZE_M": gsm},
+                    num_warps=nw,
+                    num_stages=ns,
+                )
+            )
+    return configs
+
+
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_M": 16,  "BLOCK_N": 64,  "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 16,  "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 16,  "BLOCK_N": 64,  "BLOCK_K": 256, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 32,  "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 32,  "BLOCK_N": 64,  "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 64,  "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 128, "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64,  "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64,  "BLOCK_K": 128, "GROUP_SIZE_M": 4}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64,  "GROUP_SIZE_M": 4}, num_warps=8, num_stages=1),
-    ],
-    key=["M_BUCKET", "N", "K", "HAS_LORA", "BLOCK_R"],
+    configs=_build_w8a8_configs(),
+    key=["M_BUCKET", "N", "K", "HAS_LORA", "HAS_RESIDUAL", "BLOCK_R"],
     prune_configs_by={"early_config_prune": _prune_w8a8_configs},
     restore_value=["out_ptr"],
     **_AUTOTUNE_KW,
@@ -500,6 +537,8 @@ def _w8a8_fused_gemm_kernel(
     HAS_LORA: tl.constexpr = False,
     HAS_DORA: tl.constexpr = False,
     HAS_RESIDUAL: tl.constexpr = False,
+    EVEN_K: tl.constexpr = False,
+    EVEN_N: tl.constexpr = False,
     BLOCK_R: tl.constexpr = 16,
     BLOCK_M: tl.constexpr = 64,
     BLOCK_N: tl.constexpr = 64,
@@ -528,9 +567,19 @@ def _w8a8_fused_gemm_kernel(
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
     for k in range(0, K, BLOCK_K):
-        k_mask = offs_k < (K - k)
-        a = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0)
-        b = tl.load(w_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0)
+        if EVEN_K:
+            a = tl.load(x_ptrs, mask=m_mask[:, None], other=0)
+            if EVEN_N:
+                b = tl.load(w_ptrs)
+            else:
+                b = tl.load(w_ptrs, mask=n_mask[None, :], other=0)
+        else:
+            k_mask = offs_k < (K - k)
+            a = tl.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0)
+            if EVEN_N:
+                b = tl.load(w_ptrs, mask=k_mask[:, None], other=0)
+            else:
+                b = tl.load(w_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0)
         acc = tl.dot(a, b, acc=acc, out_dtype=tl.int32)
         x_ptrs += BLOCK_K * stride_xk
         w_ptrs += BLOCK_K * stride_wk
@@ -733,6 +782,8 @@ class HipW8A8Linear(torch.nn.Module):
                     HAS_LORA=has_lora,
                     HAS_DORA=has_dora,
                     HAS_RESIDUAL=fuse_res,
+                    EVEN_K=((K % 256 == 0) if m_bucket <= 16 else (K % 128 == 0)),
+                    EVEN_N=(N % 128 == 0),
                     BLOCK_R=br,
                 )
                 if has_residual and not fuse_res:

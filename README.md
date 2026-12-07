@@ -46,8 +46,8 @@ All optimization flags default to `1` (enabled); set any variable to `0` to disa
 | Variable | Description |
 | --- | --- |
 | `AUTOROUND_FUSED_OPS` | Fused DiT/VAE Triton kernels and SeedVR2 startup hooks. |
-| `AUTOROUND_W4A8` | Hybrid W4A8 dispatch in `TritonW4A16Linear` (`M >= 1024`, `K <= 8192`, `group_size in (64, 128)`). |
-| `AUTOROUND_W4_TO_W8` | Fused 1-pass `W4 -> temp W8 (N, K)` + W8A8 Triton GEMM fast path for `TritonW4A16Linear` (`M >= 2048`, with automatic outlier fallback). |
+| `AUTOROUND_W4A8` | Hybrid W4A8 dispatch in `TritonW4A16Linear` (`M >= 512`, `group_size in (64, 128)`). |
+| `AUTOROUND_W4_TO_W8` | Fused 1-pass `W4 -> temp W8 (N, K)` + W8A8 Triton GEMM fast path for `TritonW4A16Linear` (`M >= 512`, with automatic outlier fallback). |
 | `AUTOROUND_W4_TO_W8_EXCLUDE` | Comma-separated layer-name substrings to pin to exact `W4A16` (default empty). |
 | `AUTOROUND_PROFILE_ACT_OUTLIERS` | Opt-in profiler (`0` by default) logging real-activation crest factor and `W4 -> W8` vs `W4A16` drift. |
 | `AUTOROUND_W8A8_TRITON` | Triton fused W8A8 GEMM backend (set `0` to fall back to rocBLAS/HIP `_int_mm`). |
