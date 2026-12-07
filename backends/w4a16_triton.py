@@ -677,7 +677,8 @@ class TritonW4A16Linear(torch.nn.Module):
         return False
 
     def _is_w4_to_w8_safe(self, sc: torch.Tensor) -> bool:
-        key = (sc.data_ptr(), -1 if sc.is_inference() else sc._version)
+        ref = self.scales if (self.scales is not None and sc.shape == self.scales.shape) else sc
+        key = (ref.data_ptr(), -1 if ref.is_inference() else ref._version)
         if self._w4_to_w8_safe_cache is not None and self._w4_to_w8_safe_cache[0] == key:
             return self._w4_to_w8_safe_cache[1]
         if sc.shape[0] <= 1:
@@ -717,14 +718,15 @@ class TritonW4A16Linear(torch.nn.Module):
         )
         return w8, wsc
 
-    def _is_sym_zp(self, qz: torch.Tensor) -> bool:
+    def _is_sym_zp(self, qz: torch.Tensor | None) -> bool:
         if qz is None:
             return True
-        ptr = qz.data_ptr()
-        if self._sym_zp_cache is not None and self._sym_zp_cache[0] == ptr:
+        ref = self.qzeros if (self.qzeros is not None and qz.shape == self.qzeros.shape) else qz
+        key = (ref.data_ptr(), -1 if ref.is_inference() else ref._version)
+        if self._sym_zp_cache is not None and self._sym_zp_cache[0] == key:
             return self._sym_zp_cache[1]
         is_sym = bool((qz == 0x77777777).all().item())
-        self._sym_zp_cache = (ptr, is_sym)
+        self._sym_zp_cache = (key, is_sym)
         return is_sym
 
     def _dequant_kn(self, qw: torch.Tensor, qz: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
@@ -792,6 +794,7 @@ class TritonW4A16Linear(torch.nn.Module):
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             x_bf16_for_profile=x_2d if _PROFILE_ACT_OUTLIERS else None,
+            orig_shape=orig_shape[:-1],
         )
         return out.reshape(*orig_shape[:-1], N)
 
@@ -872,6 +875,7 @@ class TritonW4A16Linear(torch.nn.Module):
         residual_scale=None,
         residual_inplace: bool = False,
         x_bf16_for_profile: torch.Tensor | None = None,
+        orig_shape=None,
     ) -> torch.Tensor:
         dev = x_int8.device
         if (
@@ -890,6 +894,7 @@ class TritonW4A16Linear(torch.nn.Module):
                 x_int8, x_sc, w8, wsc, bias, M, N, K, M, out_dtype,
                 lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
                 residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+                orig_shape=orig_shape,
             )
             if out is not None:
                 if _PROFILE_ACT_OUTLIERS and x_bf16_for_profile is not None:
@@ -975,9 +980,13 @@ class TritonW4A16Linear(torch.nn.Module):
             BLOCK_R=br,
         )
         if has_residual and not fuse_res:
-            return _apply_residual_torch(
-                out.reshape(residual.shape), residual, residual_scale, residual_inplace
-            ).reshape(M, N)
+            if residual.numel() == M * N:
+                out_r = out.reshape(residual.shape)
+            elif orig_shape is not None:
+                out_r = out.reshape(*orig_shape, N)
+            else:
+                out_r = out
+            return _apply_residual_torch(out_r, residual, residual_scale, residual_inplace).reshape(M, N)
         return out
 
     def _forward_splitk(
@@ -994,7 +1003,7 @@ class TritonW4A16Linear(torch.nn.Module):
         N = self.out_features
         dev = x_2d.device
         block_n = 64
-        block_k = 32 if self.group_size == 32 else 64
+        block_k = 64 if self.group_size % 64 == 0 else 32
         num_n = triton.cdiv(N, block_n)
         num_groups = K // self.group_size
         split_k = min(num_groups, max(1, (48 + num_n - 1) // num_n), 8)
@@ -1093,6 +1102,7 @@ class TritonW4A16Linear(torch.nn.Module):
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             x_bf16_for_profile=x_bf16_for_profile,
+            orig_shape=orig_shape,
         )
         return out.reshape(*orig_shape, N), True
 
@@ -1182,8 +1192,8 @@ class TritonW4A16Linear(torch.nn.Module):
                 x_bf16_for_profile=x_bf if _PROFILE_ACT_OUTLIERS else None,
             )
 
-        hidden, gate = x_2d.chunk(2, dim=-1)
-        act = (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+        hidden, gate = x_2d.float().chunk(2, dim=-1)
+        act = ((4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))).to(x_2d.dtype)
         return self.forward(act).reshape(*orig_shape[:-1], N)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1236,7 +1246,7 @@ class TritonW4A16Linear(torch.nn.Module):
 
         if M >= 1024 and (K * N) <= 30_000_000 and (K % 8 == 0):
             w_kn = self._dequant_kn(qw, qz, sc)
-            out = torch.addmm(bias, x_2d, w_kn) if bias is not None else torch.matmul(x_2d, w_kn)
+            out = torch.addmm(bias.to(torch.bfloat16), x_2d, w_kn) if bias is not None else torch.matmul(x_2d, w_kn)
             if out.dtype != out_dtype:
                 out = out.to(out_dtype)
             return out.reshape(*orig_shape[:-1], N)

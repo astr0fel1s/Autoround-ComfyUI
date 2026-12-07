@@ -146,9 +146,15 @@ def _prepare_residual_gate(
         if not res_2d.is_contiguous():
             res_2d = res_2d.contiguous()
 
-    if not isinstance(residual_scale, torch.Tensor) or residual_scale.ndim == 0 or residual_scale.numel() == 1:
-        g_val = float(residual_scale.item()) if isinstance(residual_scale, torch.Tensor) else float(residual_scale)
-        gate_2d = torch.tensor([[g_val]], device=dev, dtype=out_dtype)
+    if not isinstance(residual_scale, torch.Tensor):
+        gate_2d = torch.tensor([[float(residual_scale)]], device=dev, dtype=torch.float32)
+        return res_2d, gate_2d, max(1, M), 0, 0, can_inplace
+    if residual_scale.ndim == 0 or residual_scale.numel() == 1:
+        gate_2d = residual_scale.reshape(1, 1)
+        if gate_2d.device != dev:
+            gate_2d = gate_2d.to(dev, non_blocking=True)
+        if not gate_2d.is_contiguous():
+            gate_2d = gate_2d.contiguous()
         return res_2d, gate_2d, max(1, M), 0, 0, can_inplace
 
     g_last = residual_scale.shape[-1]
@@ -194,7 +200,20 @@ def _apply_residual_torch(
         if isinstance(residual_scale, torch.Tensor)
         else residual_scale
     )
-    if residual_inplace and residual.is_contiguous() and not residual.requires_grad:
+    can_ip = (
+        residual_inplace
+        and residual.is_contiguous()
+        and not residual.requires_grad
+        and residual.shape == out_c.shape
+        and (
+            not isinstance(scale_c, torch.Tensor)
+            or (
+                scale_c.ndim <= residual.ndim
+                and all(s in (1, r) for s, r in zip(reversed(scale_c.shape), reversed(residual.shape)))
+            )
+        )
+    )
+    if can_ip:
         return residual.addcmul_(out_c, scale_c)
     return torch.addcmul(residual, out_c, scale_c)
 
@@ -642,6 +661,7 @@ class HipW8A8Linear(torch.nn.Module):
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
+        orig_shape=None,
     ) -> torch.Tensor | None:
         if not w_sc.is_contiguous():
             w_sc = w_sc.contiguous()
@@ -716,8 +736,14 @@ class HipW8A8Linear(torch.nn.Module):
                     BLOCK_R=br,
                 )
                 if has_residual and not fuse_res:
+                    if residual.numel() == M * N:
+                        out_r = out.reshape(residual.shape)
+                    elif orig_shape is not None:
+                        out_r = out.reshape(*orig_shape, N)
+                    else:
+                        out_r = out
                     return _apply_residual_torch(
-                        out.reshape(residual.shape), residual, residual_scale, residual_inplace
+                        out_r, residual, residual_scale, residual_inplace
                     ).reshape(M, N)
                 return out
             except torch.cuda.OutOfMemoryError:
@@ -734,6 +760,8 @@ class HipW8A8Linear(torch.nn.Module):
         shape_key = (M_pad, N, K)
         if shape_key in _UNSUPPORTED_INT_MM_SHAPES:
             return None
+        if not w.is_contiguous():
+            w = w.contiguous()
         x_mm = x_int8
         if x_mm.shape[0] < M_pad:
             x_mm = torch.zeros((M_pad, K), device=x_int8.device, dtype=torch.int8)
@@ -816,6 +844,7 @@ class HipW8A8Linear(torch.nn.Module):
             x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, eff_dtype,
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+            orig_shape=orig_shape,
         )
         if out is not None:
             return out.reshape(*orig_shape, N), True
@@ -856,6 +885,7 @@ class HipW8A8Linear(torch.nn.Module):
             x_int8, x_sc, w, w_sc, bias, M, N, K, M, eff_dtype,
             lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
+            orig_shape=orig_shape[:-1],
         )
         if out is not None:
             return out.reshape(*orig_shape[:-1], N), True

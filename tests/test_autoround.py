@@ -162,6 +162,89 @@ class TestBackends(unittest.TestCase):
         ar.restore_quant_state()
         self.assertIsNone(w4._sym_zp_cache)
 
+    def test_w4_metadata_caches_ignore_buffer_copies(self):
+        w4 = w4_mod.TritonW4A16Linear(128, 32, group_size=32, bias=False)
+        w4.scales.copy_(torch.rand_like(w4.scales) + 0.5)
+        w4.qzeros.fill_(0x77777777)
+        self.assertTrue(w4._is_sym_zp(w4.qzeros))
+        sym_key = w4._sym_zp_cache[0]
+        self.assertTrue(w4._is_sym_zp(w4.qzeros.clone()))
+        self.assertEqual(w4._sym_zp_cache[0], sym_key)
+        w4.qzeros.fill_(0x12345678)
+        self.assertFalse(w4._is_sym_zp(w4.qzeros.clone()))
+
+        self.assertTrue(w4._is_w4_to_w8_safe(w4.scales))
+        safe_key = w4._w4_to_w8_safe_cache[0]
+        self.assertTrue(w4._is_w4_to_w8_safe(w4.scales.clone()))
+        self.assertEqual(w4._w4_to_w8_safe_cache[0], safe_key)
+
+    def test_lora_down_cpu_fallback_without_bf16_input(self):
+        torch.manual_seed(0)
+        w8 = w8_mod.HipW8A8Linear(64, 32, bias=False)
+        patcher_mod._re_quantize_qlinear(w8, torch.randn((32, 64)) * 0.2)
+        ar = patcher_mod.AutoRoundLinear(w8)
+        ar.patches = [(torch.randn((32, 4), dtype=torch.bfloat16) * 0.1, torch.randn((4, 64), dtype=torch.bfloat16) * 0.1, 4.0, 1.0)]
+        ar.merge_patches()
+        x_i8 = torch.randint(-127, 128, (5, 64), dtype=torch.int8)
+        x_sc = torch.rand((5,), dtype=torch.float32) * 0.01 + 0.001
+        x_bf = x_i8.to(torch.bfloat16) * x_sc.to(torch.bfloat16).view(-1, 1)
+        lora_h, up_t, _ = ar._prepare_epilogue_args(None, torch.device("cpu"), x_int8=x_i8, x_sc=x_sc)
+        ref_h, _, _ = ar._prepare_epilogue_args(x_bf, torch.device("cpu"))
+        self.assertTrue(torch.allclose(lora_h.float(), ref_h.float(), atol=2e-2, rtol=2e-2))
+        out = torch.zeros((5, 32), dtype=torch.bfloat16)
+        out = ar._apply_runtime_adapters(out, None, x_int8=x_i8, x_sc=x_sc)
+        self.assertTrue(torch.allclose(out.float(), (ref_h @ up_t).float(), atol=2e-2, rtol=2e-2))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_w4_splitk_group96_and_fp32_bias_addmm(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        w4 = w4_mod.TritonW4A16Linear(192, 64, group_size=96, bias=False).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.random_(-(2**31), 2**31 - 1)
+        w4.scales.copy_(torch.randn_like(w4.scales) * 0.02)
+        x = torch.randn((1, 192), device=dev, dtype=torch.bfloat16)
+        ref = F.linear(x.float(), w4.dequantize_weight().float())
+        got = w4(x)
+        self.assertGreater(F.cosine_similarity(ref.flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+        w4 = w4_mod.TritonW4A16Linear(256, 128, group_size=128, bias=True).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.random_(-(2**31), 2**31 - 1)
+        w4.scales.copy_(torch.randn_like(w4.scales) * 0.02)
+        w4.bias = torch.randn((128,), device=dev, dtype=torch.float32)
+        w4.force_w4a16 = True
+        x = torch.randn((1024, 256), device=dev, dtype=torch.bfloat16)
+        ref = F.linear(x.float(), w4.dequantize_weight().float(), w4.bias)
+        got = w4(x)
+        self.assertGreater(F.cosine_similarity(ref.flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_residual_scalar_tensor_gate_and_broadcast_residual(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        w8 = w8_mod.HipW8A8Linear(64, 32, bias=False).to(dev)
+        patcher_mod._re_quantize_qlinear(w8, torch.randn((32, 64), device=dev) * 0.2)
+        w4 = w4_mod.TritonW4A16Linear(256, 128, group_size=128, bias=False).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.fill_(0x77777777)
+        w4.scales.copy_(torch.randn_like(w4.scales).abs() * 0.02 + 0.01)
+        for layer, M, K, N in ((w8, 4, 64, 32), (w4, 1024, 256, 128)):
+            x = torch.randn((M, K), device=dev, dtype=torch.bfloat16)
+            base = layer(x).float()
+            gate = torch.tensor(0.5, device=dev, dtype=torch.bfloat16)
+            res = torch.randn((M, N), device=dev, dtype=torch.bfloat16)
+            expected = res.float() + 0.5 * base
+            got, applied = layer.forward_with_epilogue(x, residual=res, residual_scale=gate, residual_inplace=True)
+            self.assertTrue(applied)
+            self.assertTrue(torch.allclose(got.float(), expected, atol=5e-2, rtol=5e-2))
+
+            res_b = torch.randn((1, N), device=dev, dtype=torch.bfloat16)
+            expected = res_b.float() + 0.5 * base
+            got, applied = layer.forward_with_epilogue(x, residual=res_b, residual_scale=gate, residual_inplace=True)
+            self.assertTrue(applied)
+            self.assertTrue(torch.allclose(got.float(), expected, atol=5e-2, rtol=5e-2))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
     def test_gpu_kernels_sym_zp_small_m_k12288_and_situ(self):
         torch.manual_seed(0)
@@ -374,6 +457,90 @@ class TestPatcher(unittest.TestCase):
         out_sm0 = model(x)
         expected_sm0 = F.linear(x, diff_w, model.proj.bias)
         self.assertTrue(torch.allclose(out_sm0, expected_sm0, atol=2e-2, rtol=2e-2))
+
+
+class _TinyQKVModel(torch.nn.Module):
+    def __init__(self, bias=False):
+        super().__init__()
+        torch.manual_seed(2)
+        self.attn = torch.nn.Module()
+        for name in ("q", "k", "v"):
+            qlinear = w8_mod.HipW8A8Linear(64, 16, bias=bias)
+            patcher_mod._re_quantize_qlinear(qlinear, torch.randn((16, 64)) * 0.2)
+            setattr(self.attn, name, patcher_mod.AutoRoundLinear(qlinear))
+        self.model_loaded_weight_memory = 0
+        self.model_offload_buffer_memory = 0
+        self.model_lowvram = False
+        self.lowvram_patch_counter = 0
+        self.current_weight_patches_uuid = None
+        self.device = torch.device("cpu")
+
+    def forward(self, x):
+        return torch.cat([self.attn.q(x), self.attn.k(x), self.attn.v(x)], dim=-1)
+
+
+class TestPatcherLifecycle(unittest.TestCase):
+    def _make_patcher(self, model):
+        model.register_state_dict_post_hook(quirks_mod.expose_virtual_weight_keys)
+        return patcher_mod.AutoRoundModelPatcher(model, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+
+    def test_overlapping_fused_qkv_lora_and_dense_branch_keep_patch_order(self):
+        model = _TinyQKVModel()
+        x = torch.randn((3, 64), dtype=torch.bfloat16)
+        w_ref = torch.cat([m.qlinear.dequantize_weight().float() for m in (model.attn.q, model.attn.k, model.attn.v)], dim=0)
+        mp = self._make_patcher(model)
+        lora = comfy.weight_adapter.LoRAAdapter(
+            set(), (torch.randn((48, 4), dtype=torch.bfloat16) * 0.1, torch.randn((4, 64), dtype=torch.bfloat16) * 0.1, 4.0, None, None, None)
+        )
+        mp.add_patches({"attn.qkv.weight": lora}, strength_patch=1.0, strength_model=1.0)
+        mp.add_patches({"attn.q.weight": ("diff", (torch.ones((16, 64), dtype=torch.bfloat16) * 0.05,))}, strength_patch=1.0, strength_model=0.5)
+        mp.patch_model()
+
+        w_ref = comfy.lora.calculate_weight(mp.patches["attn.qkv.weight"], w_ref, "attn.qkv.weight")
+        w_ref[:16] = comfy.lora.calculate_weight(mp.patches["attn.q.weight"], w_ref[:16], "attn.q.weight")
+        out = model(x).float()
+        self.assertGreater(F.cosine_similarity(out.flatten(), F.linear(x.float(), w_ref).flatten(), dim=0).item(), 0.999)
+        self.assertTrue(torch.allclose(out, F.linear(x.float(), w_ref), atol=5e-2, rtol=5e-2))
+
+    def test_bias_patches_single_and_fused_qkv_restore_on_unpatch(self):
+        qlinear = w8_mod.HipW8A8Linear(64, 32, bias=True)
+        patcher_mod._re_quantize_qlinear(qlinear, torch.randn((32, 64)) * 0.2)
+        model = _TinyQuantModel(qlinear)
+        orig_bias = model.proj.bias.clone()
+        mp = self._make_patcher(model)
+        delta = torch.ones((32,), dtype=torch.bfloat16) * 0.25
+        mp.add_patches({"proj.bias": ("diff", (delta,))}, strength_patch=1.0, strength_model=1.0)
+        mp.patch_model()
+        self.assertTrue(torch.allclose(model.proj.bias.float(), (orig_bias + delta).float(), atol=1e-2))
+        mp.unpatch_model(unpatch_weights=True)
+        self.assertTrue(torch.equal(model.proj.bias, orig_bias))
+
+        qkv = _TinyQKVModel(bias=True)
+        mp = self._make_patcher(qkv)
+        mp.add_patches({"attn.qkv.bias": ("diff", (torch.arange(48, dtype=torch.bfloat16),))}, strength_patch=1.0, strength_model=1.0)
+        mp.patch_model()
+        self.assertTrue(torch.equal(qkv.attn.k.bias, torch.arange(16, 32, dtype=torch.bfloat16)))
+        mp.unpatch_model(unpatch_weights=True)
+        self.assertTrue(torch.equal(qkv.attn.k.bias, torch.zeros((16,), dtype=torch.bfloat16)))
+
+    def test_load_is_idempotent_and_unpatch_without_weights_keeps_adapters(self):
+        qlinear = w8_mod.HipW8A8Linear(64, 32, bias=True)
+        patcher_mod._re_quantize_qlinear(qlinear, torch.randn((32, 64)) * 0.2)
+        model = _TinyQuantModel(qlinear)
+        mp = self._make_patcher(model)
+        up = torch.randn((32, 4), dtype=torch.bfloat16) * 0.1
+        lora = comfy.weight_adapter.LoRAAdapter(set(), (up, torch.randn((4, 64), dtype=torch.bfloat16) * 0.1, 4.0, None, None, None))
+        mp.add_patches({"proj.weight": lora}, strength_patch=1.0, strength_model=1.0)
+        with mock.patch.object(mp, "_apply_autoround_loras", wraps=mp._apply_autoround_loras) as apply_loras:
+            mp.patch_model()
+            mp.load(torch.device("cpu"), full_load=True)
+            self.assertEqual(apply_loras.call_count, 1)
+            mp.load(torch.device("cpu"), full_load=True, force_patch_weights=True)
+            self.assertEqual(apply_loras.call_count, 2)
+        mp.unpatch_model(device_to=torch.device("cpu"), unpatch_weights=False)
+        self.assertIsNotNone(model.proj._merged_lora)
+        mp.unpatch_model(unpatch_weights=True)
+        self.assertIsNone(model.proj._merged_lora)
 
 
 class TestEncoderHelpers(unittest.TestCase):
