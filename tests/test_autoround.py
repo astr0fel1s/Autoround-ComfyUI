@@ -434,19 +434,77 @@ class TestPatcher(unittest.TestCase):
         mp.unpatch_model(unpatch_weights=True)
         self.assertIsNone(model.proj._merged_lora)
 
-        # 3. DoRA with strength != 1.0 routes to dense_patches and matches calculate_weight
+        # 3. DoRA with 0 < strength < 1.0 takes the fast path and matches calculate_weight
         mp.patches.clear()
-        dora_scale = torch.ones((32, 1), dtype=torch.bfloat16) * 1.2
+        dora_scale = torch.rand((32, 1), dtype=torch.bfloat16) * 0.4 + 0.8
         dora_adapter = comfy.weight_adapter.LoRAAdapter(set(), (up.squeeze(-1).squeeze(-1), torch.randn((4, 64), dtype=torch.bfloat16) * 0.1, 4.0, None, dora_scale, None))
         mp.add_patches({"proj.weight": dora_adapter}, strength_patch=0.5, strength_model=1.0)
         mp.patch_model()
-        self.assertTrue(len(model.proj.dense_patches) == 1)
-        self.assertIsNone(model.proj._dora_scale)
+        self.assertEqual(len(model.proj.dense_patches), 0)
+        self.assertIsNotNone(model.proj._dora_scale)
         out_dora = model(x)
         w_dora_ref = comfy.lora.calculate_weight(
             [(0.5, dora_adapter, 1.0, None, None)], w_dense.clone(), "proj.weight"
         ).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(model.proj.weight.float(), w_dora_ref.float(), atol=2e-2, rtol=2e-2))
         self.assertTrue(torch.allclose(out_dora, F.linear(x, w_dora_ref, model.proj.bias), atol=3e-2, rtol=3e-2))
+
+        # 3b. DoRA with strength > 1.0 falls back to dense_patches and matches calculate_weight
+        mp.unpatch_model(unpatch_weights=True)
+        mp.patches.clear()
+        mp.add_patches({"proj.weight": dora_adapter}, strength_patch=1.5, strength_model=1.0)
+        mp.patch_model()
+        self.assertEqual(len(model.proj.dense_patches), 1)
+        self.assertIsNone(model.proj._dora_scale)
+        w_dora_15 = comfy.lora.calculate_weight(
+            [(1.5, dora_adapter, 1.0, None, None)], w_dense.clone(), "proj.weight"
+        ).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(model(x), F.linear(x, w_dora_15, model.proj.bias), atol=3e-2, rtol=3e-2))
+
+        # 3c. 4D (..., 1, 1) LoHa extraction + 2D LoHa + 4D (..., 1, 1) LoKr take the fast path
+        mp.unpatch_model(unpatch_weights=True)
+        mp.patches.clear()
+        loha_4d = comfy.weight_adapter.LoHaAdapter(set(), (
+            torch.randn((32, 2, 1, 1), dtype=torch.bfloat16) * 0.1,
+            torch.randn((2, 64, 1, 1), dtype=torch.bfloat16) * 0.1,
+            4.0,
+            torch.randn((32, 2, 1, 1), dtype=torch.bfloat16) * 0.1,
+            torch.randn((2, 64, 1, 1), dtype=torch.bfloat16) * 0.1,
+            None, None, None,
+        ))
+        self.assertIsNotNone(mp._try_extract_loha(loha_4d, 64, 32))
+        loha_2d = comfy.weight_adapter.LoHaAdapter(set(), tuple(
+            t.squeeze(-1).squeeze(-1) if torch.is_tensor(t) else t for t in loha_4d.weights
+        ))
+        mp.add_patches({"proj.weight": loha_2d}, strength_patch=0.75, strength_model=1.0)
+        mp.patch_model()
+        self.assertEqual(len(model.proj.dense_patches), 0)
+        w_loha_ref = comfy.lora.calculate_weight(
+            [(0.75, loha_2d, 1.0, None, None)], w_dense.clone(), "proj.weight"
+        ).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(model(x), F.linear(x, w_loha_ref, model.proj.bias), atol=3e-2, rtol=3e-2))
+
+        mp.unpatch_model(unpatch_weights=True)
+        mp.patches.clear()
+        lokr_4d = comfy.weight_adapter.LoKrAdapter(set(), (
+            torch.randn((4, 4, 1, 1), dtype=torch.bfloat16) * 0.1,
+            None, 4.0, None, None,
+            torch.randn((8, 4, 1, 1), dtype=torch.bfloat16) * 0.1,
+            torch.randn((4, 16, 1, 1), dtype=torch.bfloat16) * 0.1,
+            None, None,
+        ))
+        self.assertIsNotNone(mp._try_extract_lokr(lokr_4d, 64, 32))
+        lokr_2d = comfy.weight_adapter.LoKrAdapter(set(), tuple(
+            t.squeeze(-1).squeeze(-1) if torch.is_tensor(t) else t for t in lokr_4d.weights
+        ))
+        mp.add_patches({"proj.weight": lokr_2d}, strength_patch=0.6, strength_model=1.0)
+        mp.patch_model()
+        self.assertEqual(len(model.proj.dense_patches), 0)
+        self.assertEqual(len(model.proj.lokr_patches), 1)
+        w_lokr_ref = comfy.lora.calculate_weight(
+            [(0.6, lokr_2d, 1.0, None, None)], w_dense.clone(), "proj.weight"
+        ).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(model(x), F.linear(x, w_lokr_ref, model.proj.bias), atol=3e-2, rtol=3e-2))
 
         # 4. strength_model == 0.0 (weight replacement / zeroing) is not skipped
         mp.unpatch_model(unpatch_weights=True)
@@ -541,6 +599,42 @@ class TestPatcherLifecycle(unittest.TestCase):
         self.assertIsNotNone(model.proj._merged_lora)
         mp.unpatch_model(unpatch_weights=True)
         self.assertIsNone(model.proj._merged_lora)
+
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_fast_dora_partial_strength_epilogue(self):
+        torch.manual_seed(7)
+        dev = torch.device("cuda")
+        M, K, N = 512, 256, 128
+        x = torch.randn((1, M, K), device=dev, dtype=torch.bfloat16) * 0.3
+        w8 = w8_mod.HipW8A8Linear(K, N, bias=True).to(dev)
+        patcher_mod._re_quantize_qlinear(w8, torch.randn((N, K), device=dev) * 0.2)
+        w8.bias.normal_(0, 0.02)
+        w4 = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=True).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.fill_(0x77777777)
+        w4.scales.copy_(torch.rand_like(w4.scales) * 0.02 + 0.005)
+        w4.bias.normal_(0, 0.02)
+
+        for ql in (w8, w4):
+            model = _TinyQuantModel(ql).to(dev)
+            model.register_state_dict_post_hook(quirks_mod.expose_virtual_weight_keys)
+            mp = patcher_mod.AutoRoundModelPatcher(model, load_device=dev, offload_device=torch.device("cpu"))
+            dora_sc = (torch.rand((N, 1), device=dev, dtype=torch.bfloat16) * 0.4 + 0.8)
+            dora = comfy.weight_adapter.LoRAAdapter(set(), (
+                torch.randn((N, 8), device=dev, dtype=torch.bfloat16) * 0.05,
+                torch.randn((8, K), device=dev, dtype=torch.bfloat16) * 0.05,
+                8.0, None, dora_sc, None,
+            ))
+            w_base = ql.dequantize_weight().float()
+            mp.add_patches({"proj.weight": dora}, strength_patch=0.6, strength_model=1.0)
+            mp.patch_model()
+            self.assertEqual(len(model.proj.dense_patches), 0)
+            self.assertIsNotNone(model.proj._dora_scale)
+            w_ref = comfy.lora.calculate_weight([(0.6, dora, 1.0, None, None)], w_base.clone(), "proj.weight")
+            ref = F.linear(x.float(), w_ref, ql.bias.float())
+            got = model(x).float()
+            self.assertGreater(F.cosine_similarity(ref.flatten(), got.flatten(), dim=0).item(), 0.999)
 
 
 class TestEncoderHelpers(unittest.TestCase):

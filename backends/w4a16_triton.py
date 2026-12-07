@@ -23,7 +23,6 @@ try:
         HipW8A8Linear,
         _apply_residual_torch,
         _prepare_residual_gate,
-        _select_block_r,
         _supports_waves_per_eu,
         quantize_row_int8,
     )
@@ -34,7 +33,6 @@ except ImportError:
         HipW8A8Linear,
         _apply_residual_torch,
         _prepare_residual_gate,
-        _select_block_r,
         _supports_waves_per_eu,
         quantize_row_int8,
     )
@@ -360,7 +358,7 @@ def _w4a16_gemm_kernel(
 
 @triton.autotune(
     configs=_build_w4a8_configs(),
-    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP", "HAS_LORA", "HAS_RESIDUAL", "BLOCK_R"],
+    key=["M_BUCKET", "N", "K", "GROUP_SIZE", "SYM_ZP", "HAS_LORA", "HAS_RESIDUAL"],
     prune_configs_by={"early_config_prune": _prune_w4a8_configs},
     restore_value=["c_ptr"],
     **_AUTOTUNE_KW,
@@ -777,7 +775,6 @@ class TritonW4A16Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -790,7 +787,7 @@ class TritonW4A16Linear(torch.nn.Module):
 
         out = self._launch_w4a8_gemm(
             x_int8, x_sc, qw, qz, sc, bias, M, N, K, out_dtype,
-            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             x_bf16_for_profile=x_2d if _PROFILE_ACT_OUTLIERS else None,
             orig_shape=orig_shape[:-1],
@@ -869,7 +866,6 @@ class TritonW4A16Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -891,7 +887,7 @@ class TritonW4A16Linear(torch.nn.Module):
             w8, wsc = self._dequant_w4_to_w8_nk(qw, qz, sc)
             out = HipW8A8Linear._forward_cuda_int8(
                 x_int8, x_sc, w8, wsc, bias, M, N, K, M, out_dtype,
-                lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+                lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
                 residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
                 orig_shape=orig_shape,
             )
@@ -936,13 +932,11 @@ class TritonW4A16Linear(torch.nn.Module):
             if not lora_up_t.is_contiguous():
                 lora_up_t = lora_up_t.contiguous()
             R = lora_h.shape[1]
-            br = block_r if block_r is not None else _select_block_r(R)
             h_arg, up_arg = lora_h, lora_up_t
             shm, shr = lora_h.stride(0), lora_h.stride(1)
             supr, supn = lora_up_t.stride(0), lora_up_t.stride(1)
         else:
             R = 0
-            br = 16
             h_arg = up_arg = out
             shm = shr = supr = supn = 0
 
@@ -978,7 +972,6 @@ class TritonW4A16Linear(torch.nn.Module):
             HAS_RESIDUAL=fuse_res,
             EVEN_K=(K % self.group_size == 0),
             EVEN_N=(N % 128 == 0),
-            BLOCK_R=br,
         )
         if has_residual and not fuse_res:
             if residual.numel() == M * N:
@@ -1078,7 +1071,6 @@ class TritonW4A16Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -1100,7 +1092,7 @@ class TritonW4A16Linear(torch.nn.Module):
         eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
         out = self._launch_w4a8_gemm(
             x_int8, x_sc, qw, qz, sc, bias, M, N, K, eff_dtype,
-            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             x_bf16_for_profile=x_bf16_for_profile,
             orig_shape=orig_shape,
@@ -1113,7 +1105,6 @@ class TritonW4A16Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -1137,7 +1128,7 @@ class TritonW4A16Linear(torch.nn.Module):
             qw, qz, sc, bias = self.qweight, self.qzeros, self.scales, self.bias
         out = self._forward_w4a8(
             x_2d, qw, qz, sc, bias, orig_shape, eff_dtype,
-            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
         )
         return out, True

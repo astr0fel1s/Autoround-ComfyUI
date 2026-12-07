@@ -12,6 +12,12 @@ from .quirks import QKV_SPECS
 _QKV_BRANCH_MAP = {f".{fused}.{leaf}": branches for fused, branches in QKV_SPECS for leaf in ("weight", "bias")}
 
 
+def _squeeze_1x1(t: torch.Tensor | None) -> torch.Tensor | None:
+    if t is not None and t.ndim == 4 and t.shape[2:] == (1, 1):
+        return t.squeeze(-1).squeeze(-1)
+    return t
+
+
 def _re_quantize_qlinear(qlinear: torch.nn.Module, w_fp32: torch.Tensor):
     """Re-quantize w_fp32 (out_features, in_features) into AutoRound layer buffers."""
     dev = qlinear.weight.device if hasattr(qlinear, "weight") else qlinear.qweight.device
@@ -85,11 +91,15 @@ class AutoRoundLinear(torch.nn.Module):
     @property
     def weight(self) -> torch.Tensor:
         w = self.qlinear.dequantize_weight()
-        for lora_up, lora_down, alpha, strength in self.patches:
-            if strength == 0:
-                continue
-            scale = (float(alpha) / lora_down.shape[0]) * float(strength)
-            w = w + (lora_up.to(device=w.device, dtype=w.dtype) @ lora_down.to(device=w.device, dtype=w.dtype)) * scale
+        if self._merged_lora is not None:
+            down_t, up_t = self._merged_lora
+            w = w + (up_t.t().to(device=w.device, dtype=w.dtype) @ down_t.t().to(device=w.device, dtype=w.dtype))
+        else:
+            for lora_up, lora_down, alpha, strength in self.patches:
+                if strength == 0:
+                    continue
+                scale = (float(alpha) / lora_down.shape[0]) * float(strength)
+                w = w + (lora_up.to(device=w.device, dtype=w.dtype) @ lora_down.to(device=w.device, dtype=w.dtype)) * scale
         for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
             w2_full = (
                 w2.to(device=w.device, dtype=w.dtype)
@@ -130,7 +140,7 @@ class AutoRoundLinear(torch.nn.Module):
 
         self.patches = [(mv(up), mv(down), alpha, strength) for up, down, alpha, strength in self.patches]
         self.lokr_patches = [(mv(w1), mv(w2), mv(w2_a), mv(w2_b), scale) for w1, w2, w2_a, w2_b, scale in self.lokr_patches]
-        self.dora_scales = [mv(t) for t in self.dora_scales]
+        self.dora_scales = [(mv(t[0]), t[1]) if isinstance(t, tuple) else mv(t) for t in self.dora_scales]
         if self._merged_lora is not None:
             self._merged_lora = tuple(mv(t) for t in self._merged_lora)
         self._dora_scale = mv(self._dora_scale)
@@ -178,24 +188,45 @@ class AutoRoundLinear(torch.nn.Module):
             self._merged_lora = (down_cat.t().contiguous(), up_cat.t().contiguous())
 
         if len(self.dora_scales) == 1:
-            dora_sc = self.dora_scales[0]
+            dora_entry = self.dora_scales[0]
+            if isinstance(dora_entry, tuple):
+                dora_sc, dora_strength = dora_entry
+                use_base_norm = True
+            else:
+                dora_sc, dora_strength = dora_entry, 1.0
+                use_base_norm = False
             ref_dev = device or (
                 self._merged_lora[0].device if self._merged_lora
                 else (self.qlinear.weight.device if hasattr(self.qlinear, "weight") else self.qlinear.qweight.device)
             )
             w_tot = self.qlinear.dequantize_weight().to(device=ref_dev, dtype=torch.float32)
-            if self._merged_lora is not None:
-                down_t, up_t = self._merged_lora
-                w_tot = w_tot + (up_t.t().to(ref_dev, torch.float32) @ down_t.t().to(ref_dev, torch.float32))
-            for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
-                w2_full = (
-                    w2.to(ref_dev, torch.float32)
-                    if w2 is not None
-                    else (w2_a.to(ref_dev, torch.float32) @ w2_b.to(ref_dev, torch.float32))
-                )
-                w_tot = w_tot + torch.kron(w1.to(ref_dev, torch.float32), w2_full) * scale
-            w_norm = w_tot.norm(dim=1).clamp(min=1e-8)
-            self._dora_scale = (dora_sc.to(device=ref_dev, dtype=torch.float32).reshape(-1) / w_norm).to(torch.bfloat16)
+            if use_base_norm:
+                w_norm = w_tot.norm(dim=1) + torch.finfo(torch.float32).eps
+                d = dora_sc.to(device=ref_dev, dtype=torch.float32).reshape(-1) / w_norm
+                if dora_strength != 1.0 and len(self.patches) == 1 and not self.lokr_patches:
+                    alpha_row = (1.0 - dora_strength) + dora_strength * d
+                    row_mult = (dora_strength * d) / alpha_row
+                    lora_up, lora_down, alpha, _ = self.patches[0]
+                    base_scale = float(alpha) / lora_down.shape[0]
+                    up_eff = (lora_up.to(device=ref_dev, dtype=torch.float32) * (base_scale * row_mult[:, None])).to(torch.bfloat16)
+                    down_eff = lora_down.to(device=ref_dev, dtype=torch.bfloat16)
+                    self._merged_lora = (down_eff.t().contiguous(), up_eff.t().contiguous())
+                    self._dora_scale = alpha_row.to(torch.bfloat16)
+                else:
+                    self._dora_scale = d.to(torch.bfloat16)
+            else:
+                if self._merged_lora is not None:
+                    down_t, up_t = self._merged_lora
+                    w_tot = w_tot + (up_t.t().to(ref_dev, torch.float32) @ down_t.t().to(ref_dev, torch.float32))
+                for w1, w2, w2_a, w2_b, scale in self.lokr_patches:
+                    w2_full = (
+                        w2.to(ref_dev, torch.float32)
+                        if w2 is not None
+                        else (w2_a.to(ref_dev, torch.float32) @ w2_b.to(ref_dev, torch.float32))
+                    )
+                    w_tot = w_tot + torch.kron(w1.to(ref_dev, torch.float32), w2_full) * scale
+                w_norm = w_tot.norm(dim=1).clamp(min=1e-8)
+                self._dora_scale = (dora_sc.to(device=ref_dev, dtype=torch.float32).reshape(-1) / w_norm).to(torch.bfloat16)
         else:
             self._dora_scale = None
 
@@ -462,14 +493,6 @@ if _orig_linear_input_act is not None and not getattr(_orig_linear_input_act, "_
                         x_int8, x_sc, x_bf16, input.shape[:-1], out_dtype,
                         residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
                     )
-                if (
-                    not linear.needs_bf16_input()
-                    and hasattr(linear.qlinear, "forward_situ")
-                ):
-                    out = linear._apply_dora_post(linear.qlinear.forward_situ(input))
-                    if residual is not None and residual_scale is not None:
-                        return _apply_residual_torch(out, residual, residual_scale, residual_inplace)
-                    return out
                 activated = _orig_linear_input_act(_ACT_PROXY, input, act, act_weight, act_eps)
                 return linear(
                     activated,
@@ -637,16 +660,14 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         reshape = weights[5] if len(weights) > 5 else None
         if reshape is not None:
             return None
-        if up.ndim == 4 and up.shape[2:] == (1, 1):
-            up = up.squeeze(-1).squeeze(-1)
-        if down.ndim == 4 and down.shape[2:] == (1, 1):
-            down = down.squeeze(-1).squeeze(-1)
+        up = _squeeze_1x1(up)
+        down = _squeeze_1x1(down)
         if up.ndim != 2 or down.ndim != 2:
             return None
 
         orig_rank = down.shape[0]
         if mid is not None:
-            mid_2d = mid.squeeze(-1).squeeze(-1) if mid.ndim == 4 and mid.shape[2:] == (1, 1) else mid
+            mid_2d = _squeeze_1x1(mid)
             if mid_2d.ndim == 2 and mid_2d.shape[1] == down.shape[0] and up.shape[1] == mid_2d.shape[0]:
                 down = (mid_2d.to(torch.float32) @ down.to(torch.float32)).to(down.dtype)
             else:
@@ -673,6 +694,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         w1a, w1b, alpha, w2a, w2b, t1, t2, dora_scale = w[:8]
         if t1 is not None or t2 is not None or None in (w1a, w1b, w2a, w2b):
             return None
+        w1a, w1b, w2a, w2b = _squeeze_1x1(w1a), _squeeze_1x1(w1b), _squeeze_1x1(w2a), _squeeze_1x1(w2b)
         if w1a.ndim != 2 or w1b.ndim != 2 or w2a.ndim != 2 or w2b.ndim != 2:
             return None
         r1, r2 = w1b.shape[0], w2b.shape[0]
@@ -699,6 +721,10 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         w1, w2, alpha, w1_a, w1_b, w2_a, w2_b, t2, dora_scale = w[:9]
         if t2 is not None or dora_scale is not None:
             return None
+        w1, w2, w1_a, w1_b, w2_a, w2_b = (
+            _squeeze_1x1(w1), _squeeze_1x1(w2), _squeeze_1x1(w1_a),
+            _squeeze_1x1(w1_b), _squeeze_1x1(w2_a), _squeeze_1x1(w2_b),
+        )
         if w1 is not None:
             w1_eff = w1
         elif w1_a is not None and w1_b is not None:
@@ -729,7 +755,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
         else:
             return None
 
-        rank = w1_b.shape[0] if w1_b is not None else (w2_b.shape[0] if w2_b is not None else None)
+        rank = w2_b.shape[0] if w2_b is not None else (w1_b.shape[0] if w1_b is not None else None)
         alpha_scale = float(alpha / rank) if (alpha is not None and float(alpha) != 0.0 and rank) else 1.0
         return w1_eff, w2_eff, w2_a_eff, w2_b_eff, alpha_scale
 
@@ -763,14 +789,21 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
 
             if lora_parts is not None:
                 up, down, alpha, dora_scale = lora_parts
-                if dora_scale is not None and not (
-                    solo
-                    and len(entries) == 1
-                    and strength == 1.0
-                    and offset is None
-                    and dora_scale.numel() == ar_mod.out_features
-                ):
-                    return None
+                if dora_scale is not None:
+                    valid_dora = (
+                        solo
+                        and len(entries) == 1
+                        and offset is None
+                        and dora_scale.ndim >= 1
+                        and dora_scale.shape[0] == ar_mod.out_features
+                        and dora_scale.numel() == ar_mod.out_features
+                        and (
+                            strength == 1.0
+                            or (0.0 < strength < 1.0 and bool((dora_scale > 0).all().item()))
+                        )
+                    )
+                    if not valid_dora:
+                        return None
                 ops.append(("lora", (up, down, alpha, strength, offset, dora_scale)))
                 continue
 
@@ -797,7 +830,7 @@ class AutoRoundModelPatcher(comfy.model_patcher.ModelPatcher):
                     if ar_mod is not None:
                         ar_mod.patches.append((up_dev, down_dev, alpha, strength))
                         if dora_scale is not None:
-                            ar_mod.dora_scales.append(dora_scale)
+                            ar_mod.dora_scales.append((dora_scale, strength))
                     else:
                         splits = [m.qlinear.out_features for m in qkv_mods]
                         for m, up_part in zip(qkv_mods, torch.split(up_dev, splits, dim=0)):

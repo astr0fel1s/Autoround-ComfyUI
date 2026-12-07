@@ -31,10 +31,6 @@ _INT8_LORA_DOWN = os.environ.get("AUTOROUND_INT8_LORA_DOWN", "1").strip().lower(
 _W8A8_LORA_EPILOGUE_MAX_RANK = 128
 
 
-def _select_block_r(R: int) -> int:
-    return 16
-
-
 def _select_down_block_r(R: int) -> int:
     if R <= 16:
         return 16
@@ -308,84 +304,6 @@ def _quant_row_int8_two_pass_kernel(
             tl.store(q_row_ptr + offs_k, zeros, mask=offs_k < K)
 
 
-@triton.jit
-def _situ_quant_row_int8_single_pass_kernel(
-    x_ptr, x_int8_ptr, x_sc_ptr,
-    M_valid, K, stride_xm, stride_qm,
-    BLOCK_K: tl.constexpr,
-):
-    row = tl.program_id(0)
-    offs_k = tl.arange(0, BLOCK_K)
-    mask = offs_k < K
-    q_row_ptr = x_int8_ptr + row * stride_qm
-
-    if row < M_valid:
-        row_ptr = x_ptr + row * stride_xm
-        h = tl.load(row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
-        g = tl.load(row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
-        tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
-        tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
-        vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25)
-        vals = tl.where(mask, vals, 0.0)
-
-        row_max = tl.max(tl.abs(vals), axis=0)
-        scale = tl.maximum(row_max / 127.0, 1e-8)
-        inv_scale = 1.0 / scale
-        tl.store(x_sc_ptr + row, scale)
-
-        scaled = vals * inv_scale
-        rounded = tl.where(scaled >= 0.0, scaled + 0.5, scaled - 0.5).to(tl.int32)
-        q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
-        tl.store(q_row_ptr + offs_k, q, mask=mask)
-    else:
-        tl.store(q_row_ptr + offs_k, tl.zeros((BLOCK_K,), dtype=tl.int8), mask=mask)
-
-
-@triton.jit
-def _situ_quant_row_int8_two_pass_kernel(
-    x_ptr, x_int8_ptr, x_sc_ptr,
-    M_valid, K, stride_xm, stride_qm,
-    BLOCK_K: tl.constexpr,
-):
-    row = tl.program_id(0)
-    x_row_ptr = x_ptr + row * stride_xm
-    q_row_ptr = x_int8_ptr + row * stride_qm
-
-    if row < M_valid:
-        row_max = 0.0
-        for k_start in range(0, K, BLOCK_K):
-            offs_k = k_start + tl.arange(0, BLOCK_K)
-            mask = offs_k < K
-            h = tl.load(x_row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
-            g = tl.load(x_row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
-            tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
-            tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
-            vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25)
-            vals = tl.where(mask, vals, 0.0)
-            row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=0))
-
-        scale = tl.maximum(row_max / 127.0, 1e-8)
-        inv_scale = 1.0 / scale
-        tl.store(x_sc_ptr + row, scale)
-
-        for k_start in range(0, K, BLOCK_K):
-            offs_k = k_start + tl.arange(0, BLOCK_K)
-            mask = offs_k < K
-            h = tl.load(x_row_ptr + offs_k, mask=mask, other=0.0).to(tl.float32)
-            g = tl.load(x_row_ptr + K + offs_k, mask=mask, other=0.0).to(tl.float32)
-            tanh_g4 = 2.0 * tl.sigmoid(0.5 * g) - 1.0
-            tanh_h25 = 2.0 * tl.sigmoid(0.08 * h) - 1.0
-            vals = (4.0 * tanh_g4 * tl.sigmoid(g)) * (25.0 * tanh_h25) * inv_scale
-            rounded = tl.where(vals >= 0.0, vals + 0.5, vals - 0.5).to(tl.int32)
-            q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
-            tl.store(q_row_ptr + offs_k, q, mask=mask)
-    else:
-        zeros = tl.zeros((BLOCK_K,), dtype=tl.int8)
-        for k_start in range(0, K, BLOCK_K):
-            offs_k = k_start + tl.arange(0, BLOCK_K)
-            tl.store(q_row_ptr + offs_k, zeros, mask=offs_k < K)
-
-
 def quantize_row_int8(x_2d: torch.Tensor, M_pad: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize (M, K) activations per-row symmetrically to int8 + fp32 scales."""
     M, K = x_2d.shape
@@ -407,34 +325,6 @@ def quantize_row_int8(x_2d: torch.Tensor, M_pad: int | None = None) -> tuple[tor
         _quant_row_int8_two_pass_kernel[(rows,)](
             x_2d, x_int8, x_sc,
             M, K, x_2d.stride(0), x_int8.stride(0),
-            BLOCK_K=2048,
-            num_warps=4,
-        )
-    return x_int8, x_sc
-
-
-def quantize_situ_int8(x_2d_2k: torch.Tensor, M_pad: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute situ([hidden | gate]) in registers and quantize rows directly to int8."""
-    M, two_k = x_2d_2k.shape
-    K = two_k // 2
-    rows = M_pad if M_pad is not None else M
-    dev = x_2d_2k.device
-    x_int8 = torch.empty((rows, K), device=dev, dtype=torch.int8)
-    x_sc = torch.empty((M,), device=dev, dtype=torch.float32)
-
-    if K <= 8192:
-        block_k = max(256, triton.next_power_of_2(K))
-        num_warps = 8 if block_k >= 8192 else 4
-        _situ_quant_row_int8_single_pass_kernel[(rows,)](
-            x_2d_2k, x_int8, x_sc,
-            M, K, x_2d_2k.stride(0), x_int8.stride(0),
-            BLOCK_K=block_k,
-            num_warps=num_warps,
-        )
-    else:
-        _situ_quant_row_int8_two_pass_kernel[(rows,)](
-            x_2d_2k, x_int8, x_sc,
-            M, K, x_2d_2k.stride(0), x_int8.stride(0),
             BLOCK_K=2048,
             num_warps=4,
         )
@@ -513,7 +403,7 @@ def _build_w8a8_configs():
 
 @triton.autotune(
     configs=_build_w8a8_configs(),
-    key=["M_BUCKET", "N", "K", "HAS_LORA", "HAS_RESIDUAL", "BLOCK_R"],
+    key=["M_BUCKET", "N", "K", "HAS_LORA", "HAS_RESIDUAL"],
     prune_configs_by={"early_config_prune": _prune_w8a8_configs},
     restore_value=["out_ptr"],
     **_AUTOTUNE_KW,
@@ -706,7 +596,6 @@ class HipW8A8Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -745,13 +634,11 @@ class HipW8A8Linear(torch.nn.Module):
                     if not lora_up_t.is_contiguous():
                         lora_up_t = lora_up_t.contiguous()
                     R = lora_h.shape[1]
-                    br = block_r if block_r is not None else _select_block_r(R)
                     h_arg, up_arg = lora_h, lora_up_t
                     shm, shr = lora_h.stride(0), lora_h.stride(1)
                     supr, supn = lora_up_t.stride(0), lora_up_t.stride(1)
                 else:
                     R = 0
-                    br = 16
                     h_arg = up_arg = out
                     shm = shr = supr = supn = 0
 
@@ -784,7 +671,6 @@ class HipW8A8Linear(torch.nn.Module):
                     HAS_RESIDUAL=fuse_res,
                     EVEN_K=((K % 256 == 0) if m_bucket <= 16 else (K % 128 == 0)),
                     EVEN_N=(N % 128 == 0),
-                    BLOCK_R=br,
                 )
                 if has_residual and not fuse_res:
                     if residual.numel() == M * N:
@@ -872,7 +758,6 @@ class HipW8A8Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -893,7 +778,7 @@ class HipW8A8Linear(torch.nn.Module):
         eff_dtype = residual.dtype if (residual is not None and residual_scale is not None) else out_dtype
         out = self._forward_cuda_int8(
             x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, eff_dtype,
-            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             orig_shape=orig_shape,
         )
@@ -907,7 +792,6 @@ class HipW8A8Linear(torch.nn.Module):
         lora_h: torch.Tensor | None = None,
         lora_up_t: torch.Tensor | None = None,
         dora_scale: torch.Tensor | None = None,
-        block_r: int | None = None,
         residual: torch.Tensor | None = None,
         residual_scale=None,
         residual_inplace: bool = False,
@@ -934,7 +818,7 @@ class HipW8A8Linear(torch.nn.Module):
         x_int8, x_sc = quantize_row_int8(x_2d, M_pad=None)
         out = self._forward_cuda_int8(
             x_int8, x_sc, w, w_sc, bias, M, N, K, M, eff_dtype,
-            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale, block_r=block_r,
+            lora_h=lora_h, lora_up_t=lora_up_t, dora_scale=dora_scale,
             residual=residual, residual_scale=residual_scale, residual_inplace=residual_inplace,
             orig_shape=orig_shape[:-1],
         )
@@ -997,7 +881,8 @@ class HipW8A8Linear(torch.nn.Module):
                     bias = self.bias.to(dev, non_blocking=True) if self.bias is not None else None
                 else:
                     w, w_sc, bias = self.weight, self.weight_scale, self.bias
-                x_int8, x_sc = quantize_situ_int8(x_2d, M_pad=None if _USE_TRITON_W8A8 else M_pad)
+                from .fused_ops import situ_quant_int8
+                x_int8, x_sc, _ = situ_quant_int8(x_2d, return_bf16=False, M_pad=None if _USE_TRITON_W8A8 else M_pad)
                 out = self._forward_cuda_int8(x_int8, x_sc, w, w_sc, bias, M, N, K, M_pad, out_dtype)
                 if out is not None:
                     return out.reshape(*orig_shape[:-1], N)
