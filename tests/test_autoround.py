@@ -246,6 +246,39 @@ class TestBackends(unittest.TestCase):
             self.assertTrue(torch.allclose(got.float(), expected, atol=5e-2, rtol=5e-2))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
+    def test_gpu_w4_splitk_small_m(self):
+        torch.manual_seed(0)
+        dev = torch.device("cuda")
+        for sym_zp in (True, False):
+            for has_bias in (True, False):
+                w4 = w4_mod.TritonW4A16Linear(4096, 2048, group_size=128, bias=has_bias).to(dev)
+                w4.qweight.random_(-(2**31), 2**31 - 1)
+                if sym_zp:
+                    w4.qzeros.fill_(0x77777777)
+                else:
+                    w4.qzeros.random_(-(2**31), 2**31 - 1)
+                w4.scales.copy_(torch.randn_like(w4.scales) * 0.02)
+                if has_bias:
+                    w4.bias.normal_(0, 0.05)
+                w_ref = w4.dequantize_weight().float()
+                b_ref = w4.bias.float() if has_bias else None
+                for m in (2, 4, 16):
+                    x = torch.randn((m, 4096), device=dev, dtype=torch.bfloat16) * 0.5
+                    ref = F.linear(x.float(), w_ref, b_ref)
+                    got = w4(x)
+                    self.assertGreater(F.cosine_similarity(ref.flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+        w4_96 = w4_mod.TritonW4A16Linear(4608, 2048, group_size=96, bias=True).to(dev)
+        w4_96.qweight.random_(-(2**31), 2**31 - 1)
+        w4_96.qzeros.random_(-(2**31), 2**31 - 1)
+        w4_96.scales.copy_(torch.randn_like(w4_96.scales) * 0.02)
+        w4_96.bias.normal_(0, 0.05)
+        x_96 = torch.randn((4, 4608), device=dev, dtype=torch.bfloat16) * 0.5
+        ref_96 = F.linear(x_96.float(), w4_96.dequantize_weight().float(), w4_96.bias.float())
+        got_96 = w4_96(x_96)
+        self.assertGreater(F.cosine_similarity(ref_96.flatten(), got_96.float().flatten(), dim=0).item(), 0.999)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")
     def test_gpu_kernels_sym_zp_small_m_k12288_and_situ(self):
         torch.manual_seed(0)
         dev = torch.device("cuda")

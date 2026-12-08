@@ -534,6 +534,57 @@ def _w4a16_splitk_kernel(
 
 
 @triton.jit
+def _w4a16_splitk_gemm_kernel(
+    a_ptr, qw_ptr, qz_ptr, scales_ptr, partial_ptr,
+    M, N, K,
+    stride_am, stride_ak, stride_qwk, stride_qwn,
+    stride_qzg, stride_qzn, stride_sg, stride_sn,
+    stride_ps, stride_pm, stride_pn,
+    GROUP_SIZE: tl.constexpr, SYM_ZP: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_k8 = tl.arange(0, BLOCK_K // 8)
+    shifts = (tl.arange(0, 8) * 4)[None, :, None]
+    m_mask = offs_m < M
+    n_mask = offs_n < N
+
+    num_groups = tl.cdiv(K, GROUP_SIZE)
+    groups_per_split = tl.cdiv(num_groups, SPLIT_K)
+    g_start = pid_k * groups_per_split
+    g_end = tl.maximum(g_start, tl.minimum(g_start + groups_per_split, num_groups))
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    if g_start < g_end:
+        for group_idx in range(g_start, g_end):
+            scale_bf = tl.load(scales_ptr + group_idx * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.bfloat16)
+            if not SYM_ZP:
+                qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+                zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+
+            for sub in tl.static_range(GROUP_SIZE // BLOCK_K):
+                k_start = group_idx * GROUP_SIZE + sub * BLOCK_K
+                cur_k = k_start + offs_k
+                p_idx = (k_start // 8) + offs_k8
+                a = tl.load(a_ptr + offs_m[:, None] * stride_am + cur_k[None, :] * stride_ak, mask=m_mask[:, None], other=0.0)
+                qw = tl.load(qw_ptr + p_idx[:, None] * stride_qwk + offs_n[None, :] * stride_qwn, mask=n_mask[None, :], other=0)
+                w_int = ((qw[:, None, :] >> shifts) & 0xF).reshape(BLOCK_K, BLOCK_N)
+                if SYM_ZP:
+                    w = (w_int - 8).to(tl.bfloat16) * scale_bf[None, :]
+                else:
+                    w = (w_int - zp[None, :]).to(tl.bfloat16) * scale_bf[None, :]
+                acc = tl.dot(a, w, acc)
+
+    p_ptrs = partial_ptr + pid_k * stride_ps + offs_m[:, None] * stride_pm + offs_n[None, :] * stride_pn
+    tl.store(p_ptrs, acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
 def _dequant_w4_to_kn_kernel(
     qw_ptr, qz_ptr, sc_ptr, out_ptr,
     K, N,
@@ -1027,6 +1078,52 @@ class TritonW4A16Linear(torch.nn.Module):
             out = out.to(out_dtype)
         return out.reshape(*orig_shape[:-1], N)
 
+    def _forward_splitk_small_m(
+        self,
+        x_2d: torch.Tensor,
+        qw: torch.Tensor,
+        qz: torch.Tensor,
+        sc: torch.Tensor,
+        bias: torch.Tensor | None,
+        orig_shape,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        x_bf = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
+        M, K = x_bf.shape
+        N = self.out_features
+        dev = x_bf.device
+        block_m, block_n = 16, 64
+        block_k = 64 if self.group_size % 64 == 0 else 32
+        num_n = triton.cdiv(N, block_n)
+        num_groups = K // self.group_size
+        split_k = max(2, min(4, num_groups)) if num_groups >= 2 else 1
+
+        partial = torch.empty((split_k, M, N), device=dev, dtype=torch.float32)
+        wpe_kw = {"waves_per_eu": 2} if _supports_waves_per_eu() else {}
+        _w4a16_splitk_gemm_kernel[(num_n, split_k)](
+            x_bf, qw, qz, sc, partial,
+            M, N, K,
+            x_bf.stride(0), x_bf.stride(1),
+            qw.stride(0), qw.stride(1),
+            qz.stride(0), qz.stride(1),
+            sc.stride(0), sc.stride(1),
+            partial.stride(0), partial.stride(1), partial.stride(2),
+            GROUP_SIZE=self.group_size,
+            SYM_ZP=self._is_sym_zp(qz),
+            SPLIT_K=split_k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=4,
+            **wpe_kw,
+        )
+        out = partial.sum(dim=0)
+        if bias is not None:
+            out = out + bias.to(torch.float32)
+        if out.dtype != out_dtype:
+            out = out.to(out_dtype)
+        return out.reshape(*orig_shape[:-1], N)
+
     def dequantize_weight(self) -> torch.Tensor:
         if self.qweight.is_cuda:
             return self._dequant_kn(self.qweight, self.qzeros, self.scales).t().contiguous()
@@ -1222,6 +1319,9 @@ class TritonW4A16Linear(torch.nn.Module):
 
         if M == 1 and (K % self.group_size == 0):
             return self._forward_splitk(x_2d, qw, qz, sc, bias, orig_shape, out_dtype)
+
+        if 2 <= M <= 16 and (K % self.group_size == 0) and K >= 4096 and N < 3072:
+            return self._forward_splitk_small_m(x_2d, qw, qz, sc, bias, orig_shape, out_dtype)
 
         if (
             not self._is_excluded_from_w4_to_w8()
