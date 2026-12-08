@@ -1680,6 +1680,14 @@ def bump_fused_weight_epoch(diffusion_model):
     clear_fused_caches(diffusion_model)
 
 
+def _tensor_version(t: torch.Tensor | None) -> int:
+    if t is None:
+        return -1
+    if t.is_inference():
+        return -2
+    return int(t._version)
+
+
 def _linear_weight_sig(lin) -> tuple:
     from ..patcher import AutoRoundLinear
     if isinstance(lin, AutoRoundLinear):
@@ -1688,15 +1696,17 @@ def _linear_weight_sig(lin) -> tuple:
         w_ptr = w_t.data_ptr() if w_t is not None else 0
         lora_ptr = lin._merged_lora[0].data_ptr() if lin._merged_lora is not None else 0
         dora_ptr = lin._dora_scale.data_ptr() if lin._dora_scale is not None else 0
-        return (w_ptr, lora_ptr, dora_ptr, len(lin.lokr_patches), len(lin.dense_patches))
+        return (w_ptr, _tensor_version(w_t), lora_ptr, dora_ptr, len(lin.lokr_patches), len(lin.dense_patches))
     w = getattr(lin, "weight", None)
     return (w.data_ptr() if torch.is_tensor(w) else 0,)
 
 
 def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, out_dtype: torch.dtype):
     from ..patcher import AutoRoundLinear
+    from . import w8a8_hip as _w8_hip
+    from . import w4a16_triton as _w4_triton
     from .w8a8_hip import HipW8A8Linear, can_use_int8_lora_down, int8_lora_down
-    from .w4a16_triton import TritonW4A16Linear, _w4a8_gemm_kernel, _bucket_m
+    from .w4a16_triton import TritonW4A16Linear, _w4a8_gemm_kernel, _bucket_m, _get_w8_scratch, _w4_to_w8_nk_kernel
 
     if not (isinstance(q_ar, AutoRoundLinear) and isinstance(k_ar, AutoRoundLinear) and isinstance(v_ar, AutoRoundLinear)):
         return None
@@ -1729,7 +1739,12 @@ def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, ou
     if isinstance(q_ql, HipW8A8Linear):
         if q_ql.weight.device != dev or k_ql.weight.device != dev or v_ql.weight.device != dev:
             return None
-        w_sig = (q_ql.weight.data_ptr(), k_ql.weight.data_ptr(), v_ql.weight.data_ptr(), dev, lora_sig, dora_sig)
+        w_sig = (
+            q_ql.weight.data_ptr(), _tensor_version(q_ql.weight),
+            k_ql.weight.data_ptr(), _tensor_version(k_ql.weight),
+            v_ql.weight.data_ptr(), _tensor_version(v_ql.weight),
+            dev, lora_sig, dora_sig,
+        )
         cache = getattr(cache_owner, "_autoround_fused_qkv", None)
         if cache is None or cache["sig"] != w_sig:
             w_qkv = torch.cat([q_ql.weight, k_ql.weight, v_ql.weight], dim=0)
@@ -1738,7 +1753,12 @@ def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, ou
             for idx_b, ql in enumerate((q_ql, k_ql, v_ql)):
                 ql._buffers["weight"] = w_qkv[idx_b * N : (idx_b + 1) * N]
                 ql._buffers["weight_scale"] = sc_qkv[idx_b * N : (idx_b + 1) * N]
-            w_sig = (q_ql.weight.data_ptr(), k_ql.weight.data_ptr(), v_ql.weight.data_ptr(), dev, lora_sig, dora_sig)
+            w_sig = (
+                q_ql.weight.data_ptr(), _tensor_version(q_ql.weight),
+                k_ql.weight.data_ptr(), _tensor_version(k_ql.weight),
+                v_ql.weight.data_ptr(), _tensor_version(v_ql.weight),
+                dev, lora_sig, dora_sig,
+            )
             down_cat = None
             up_slices = None
             if any(m._merged_lora is not None for m in (q_ar, k_ar, v_ar)):
@@ -1786,13 +1806,26 @@ def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, ou
             return None
         if q_ql.qweight.device != dev or k_ql.qweight.device != dev or v_ql.qweight.device != dev:
             return None
-        w_sig = (q_ql.qweight.data_ptr(), k_ql.qweight.data_ptr(), v_ql.qweight.data_ptr(), dev, lora_sig, dora_sig)
+        if any(ql._is_excluded_from_w4_to_w8() for ql in (q_ql, k_ql, v_ql)):
+            return None
+        w_sig = (
+            q_ql.qweight.data_ptr(), _tensor_version(q_ql.qweight),
+            k_ql.qweight.data_ptr(), _tensor_version(k_ql.qweight),
+            v_ql.qweight.data_ptr(), _tensor_version(v_ql.qweight),
+            dev, lora_sig, dora_sig,
+        )
         cache = getattr(cache_owner, "_autoround_fused_qkv", None)
         if cache is None or cache["sig"] != w_sig:
             qw_qkv = torch.cat([q_ql.qweight, k_ql.qweight, v_ql.qweight], dim=1).contiguous()
             qz_qkv = torch.cat([q_ql.qzeros, k_ql.qzeros, v_ql.qzeros], dim=1).contiguous()
             sc_qkv = torch.cat([q_ql.scales, k_ql.scales, v_ql.scales], dim=1).contiguous()
             sym_zp = q_ql._is_sym_zp(q_ql.qzeros) and k_ql._is_sym_zp(k_ql.qzeros) and v_ql._is_sym_zp(v_ql.qzeros)
+            scales_safe = (
+                q_ql.group_size >= 32
+                and q_ql.group_size % 32 == 0
+                and K % q_ql.group_size == 0
+                and all(ql._is_w4_to_w8_safe(ql.scales) for ql in (q_ql, k_ql, v_ql))
+            )
             down_cat = None
             up_slices = None
             if any(m._merged_lora is not None for m in (q_ar, k_ar, v_ar)):
@@ -1822,46 +1855,76 @@ def _fused_qkv_3way_prequant(cache_owner, q_ar, k_ar, v_ar, x_i8, x_sc, x_bf, ou
                 ], dim=0)
             cache = {
                 "sig": w_sig, "kind": "w4", "qw": qw_qkv, "qz": qz_qkv, "sc": sc_qkv, "sym_zp": sym_zp,
+                "scales_safe": scales_safe,
                 "down_cat": down_cat, "up_slices": up_slices, "dora_cat": dora_cat,
             }
             cache_owner._autoround_fused_qkv = cache
 
-        out_2d = torch.empty((M, 3 * N), device=dev, dtype=out_dtype)
         dora_ep = cache["dora_cat"] if (cache["down_cat"] is None and cache["dora_cat"] is not None) else None
-        dora_arg = dora_ep.contiguous() if dora_ep is not None else out_2d
-        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(3 * N, META["BLOCK_N"]),)
-        _w4a8_gemm_kernel[grid](
-            x_i8, x_sc, cache["qw"], cache["qz"], cache["sc"],
-            out_2d, out_2d,
-            out_2d, out_2d, dora_arg,
-            out_2d, out_2d,
-            M, 3 * N, K, 0, _bucket_m(M),
-            1,
-            x_i8.stride(0), x_i8.stride(1),
-            cache["qw"].stride(0), cache["qw"].stride(1),
-            cache["qz"].stride(0), cache["qz"].stride(1),
-            cache["sc"].stride(0), cache["sc"].stride(1),
-            out_2d.stride(0), out_2d.stride(1),
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            GROUP_SIZE=q_ql.group_size,
-            HAS_BIAS=False,
-            SYM_ZP=cache["sym_zp"],
-            HAS_LORA=False,
-            HAS_DORA=(dora_ep is not None),
-            HAS_RESIDUAL=False,
-            EVEN_K=(K % q_ql.group_size == 0),
-            EVEN_N=((3 * N) % 128 == 0),
-            BLOCK_R=16,
-        )
+        out_2d = None
+        if (
+            _w4_triton._ENABLE_W4_TO_W8
+            and _w4_triton._USE_TRITON_W8A8
+            and M >= 512
+            and cache["scales_safe"]
+            and not any(ql.disable_w4_to_w8 for ql in (q_ql, k_ql, v_ql))
+        ):
+            w8, wsc = _get_w8_scratch(dev, 3 * N, K)
+            _w4_to_w8_nk_kernel[(triton.cdiv(3 * N, 64),)](
+                cache["qw"], cache["qz"], cache["sc"], w8, wsc,
+                K, 3 * N, K // q_ql.group_size,
+                cache["qw"].stride(0), cache["qw"].stride(1),
+                cache["qz"].stride(0), cache["qz"].stride(1),
+                cache["sc"].stride(0), cache["sc"].stride(1),
+                w8.stride(0), w8.stride(1),
+                GROUP_SIZE=q_ql.group_size,
+                SYM_ZP=cache["sym_zp"],
+                BLOCK_N=64,
+                num_warps=4,
+            )
+            out_2d = HipW8A8Linear._forward_cuda_int8(
+                x_i8, x_sc, w8, wsc, None, M, 3 * N, K, M, out_dtype,
+                dora_scale=dora_ep,
+            )
+        if out_2d is None:
+            out_2d = torch.empty((M, 3 * N), device=dev, dtype=out_dtype)
+            dora_arg = dora_ep.contiguous() if dora_ep is not None else out_2d
+            grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(3 * N, META["BLOCK_N"]),)
+            _w4a8_gemm_kernel[grid](
+                x_i8, x_sc, cache["qw"], cache["qz"], cache["sc"],
+                out_2d, out_2d,
+                out_2d, out_2d, dora_arg,
+                out_2d, out_2d,
+                M, 3 * N, K, 0, _bucket_m(M),
+                1,
+                x_i8.stride(0), x_i8.stride(1),
+                cache["qw"].stride(0), cache["qw"].stride(1),
+                cache["qz"].stride(0), cache["qz"].stride(1),
+                cache["sc"].stride(0), cache["sc"].stride(1),
+                out_2d.stride(0), out_2d.stride(1),
+                0, 0, 0, 0,
+                0, 0, 0, 0,
+                GROUP_SIZE=q_ql.group_size,
+                HAS_BIAS=False,
+                SYM_ZP=cache["sym_zp"],
+                HAS_LORA=False,
+                HAS_DORA=(dora_ep is not None),
+                HAS_RESIDUAL=False,
+                EVEN_K=(K % q_ql.group_size == 0),
+                EVEN_N=((3 * N) % 128 == 0),
+                BLOCK_R=16,
+            )
         dora_applied_in_epilogue = dora_ep is not None
 
     if cache["down_cat"] is not None and M > 0:
         R_tot = cache["down_cat"].shape[1]
-        if x_bf is None or (can_use_int8_lora_down(M, R_tot, True) and M >= 2048 and R_tot <= 32):
+        if x_i8.is_cuda and ((x_bf is None and _w8_hip._INT8_LORA_DOWN) or (can_use_int8_lora_down(M, R_tot, True) and M >= 2048 and R_tot <= 32)):
             h_all = int8_lora_down(x_i8, x_sc, cache["down_cat"])
-        else:
+        elif x_bf is not None:
             x_b = x_bf if x_bf.dtype == torch.bfloat16 else x_bf.to(torch.bfloat16)
+            h_all = x_b @ cache["down_cat"]
+        else:
+            x_b = x_i8[:M].to(torch.bfloat16) * x_sc.to(torch.bfloat16).view(-1, 1)
             h_all = x_b @ cache["down_cat"]
         for i, sl in enumerate(cache["up_slices"]):
             if sl is None:
@@ -1926,9 +1989,12 @@ def moss_fused_norm_qkv(blk, x: torch.Tensor, mod) -> tuple[torch.Tensor, torch.
         need_bf16 = qkv_lin.needs_prequant_bf16(M, True)
     else:
         from .w8a8_hip import can_use_int8_lora_down
+        from . import w4a16_triton as _w4_triton
         r_tot = sum(m._merged_lora[0].shape[1] for m in mods if m._merged_lora is not None)
-        need_bf16 = any(bool(m.lokr_patches) for m in mods) or (
-            r_tot > 0 and not can_use_int8_lora_down(M, r_tot, True)
+        need_bf16 = (
+            (_w4_triton._PROFILE_ACT_OUTLIERS and any(hasattr(m.qlinear, "qweight") for m in mods))
+            or any(bool(m.lokr_patches) for m in mods)
+            or (r_tot > 0 and not can_use_int8_lora_down(M, r_tot, True))
         )
     m_pad = _max_m_pad(mods, M)
     weight, _, stream = comfy.ops.cast_bias_weight(blk.norm1, x, offloadable=True)
@@ -2071,14 +2137,6 @@ def _patch_moss_blocks(dm):
             return _fused_forward
 
         block.forward = _make_moss_fused(block, orig_forward)
-
-
-def _tensor_version(t: torch.Tensor | None) -> int:
-    if t is None:
-        return -1
-    if t.is_inference():
-        return -2
-    return t._version
 
 
 def _patch_anima_blocks(dm):
@@ -2483,9 +2541,11 @@ def _patch_anima_blocks(dm):
                     and all(isinstance(m, AutoRoundLinear) and m.can_use_prequant(M, True) for m in sa_mods)
                 ):
                     from .w8a8_hip import can_use_int8_lora_down
+                    from . import w4a16_triton as _w4_triton
                     r_sa_tot = sum(m._merged_lora[0].shape[1] for m in sa_mods if m._merged_lora is not None)
                     need_sa_bf16 = (
-                        any(bool(m.lokr_patches) for m in sa_mods)
+                        (_w4_triton._PROFILE_ACT_OUTLIERS and any(hasattr(m.qlinear, "qweight") for m in sa_mods))
+                        or any(bool(m.lokr_patches) for m in sa_mods)
                         or (r_sa_tot > 0 and not can_use_int8_lora_down(M, r_sa_tot, True))
                     )
                     sa_i8, sa_sc, sa_bf = ln_adaln_quant_int8(

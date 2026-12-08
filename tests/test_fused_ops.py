@@ -1507,6 +1507,60 @@ class TestFusedOps(unittest.TestCase):
             w4_mod.reset_act_outlier_profiler()
             w4_mod.clear_w8_scratch()
 
+    def test_fused_qkv_3way_prequant_w4_to_w8_and_fallbacks(self):
+        torch.manual_seed(17)
+        dev = torch.device("cuda")
+        K, N = 256, 128
+        for sym_zp in (True, False):
+            for M in (512, 1024):
+                owner = nn.Module()
+                mods = []
+                for _ in range(3):
+                    ql = w4_mod.TritonW4A16Linear(K, N, group_size=128, bias=False).to(dev)
+                    ql.qweight.random_(-(2**31), 2**31 - 1)
+                    if sym_zp:
+                        ql.qzeros.fill_(0x77777777)
+                    else:
+                        ql.qzeros.random_(-(2**31), 2**31 - 1)
+                    ql.scales.copy_(torch.rand_like(ql.scales) * 0.02 + 0.005)
+                    mods.append(patcher_mod.AutoRoundLinear(ql).to(dev))
+                q_ar, k_ar, v_ar = mods
+                x = torch.randn((M, K), device=dev, dtype=torch.bfloat16) * 0.4
+                x_i8, x_sc = w8_mod.quantize_row_int8(x)
+
+                ref = torch.cat([
+                    q_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                    k_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                    v_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                ], dim=-1)
+                got = fused_ops._fused_qkv_3way_prequant(owner, q_ar, k_ar, v_ar, x_i8, x_sc, None, torch.bfloat16)
+                self.assertIsNotNone(got)
+                self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+                # disable_w4_to_w8=True falls back to _w4a8_gemm_kernel and still matches
+                q_ar.qlinear.disable_w4_to_w8 = True
+                got_w4a8 = fused_ops._fused_qkv_3way_prequant(owner, q_ar, k_ar, v_ar, x_i8, x_sc, None, torch.bfloat16)
+                self.assertIsNotNone(got_w4a8)
+                self.assertGreater(F.cosine_similarity(ref.float().flatten(), got_w4a8.float().flatten(), dim=0).item(), 0.999)
+                q_ar.qlinear.disable_w4_to_w8 = False
+
+                # Outlier spike disables W4->W8 automatically without failing
+                k_ar.qlinear.scales[0, : max(4, N // 10)] *= 100.0
+                k_ar.qlinear.invalidate_caches()
+                owner._autoround_fused_qkv = None
+                ref_out = torch.cat([
+                    q_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                    k_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                    v_ar.forward_prequant(x_i8, x_sc, None, (M,), torch.bfloat16),
+                ], dim=-1)
+                got_out = fused_ops._fused_qkv_3way_prequant(owner, q_ar, k_ar, v_ar, x_i8, x_sc, None, torch.bfloat16)
+                self.assertIsNotNone(got_out)
+                self.assertGreater(F.cosine_similarity(ref_out.float().flatten(), got_out.float().flatten(), dim=0).item(), 0.999)
+
+                # force_w4a16=True returns None so caller falls back to W4A16
+                v_ar.qlinear.force_w4a16 = True
+                self.assertIsNone(fused_ops._fused_qkv_3way_prequant(owner, q_ar, k_ar, v_ar, x_i8, x_sc, None, torch.bfloat16))
+
 
 if __name__ == "__main__":
     unittest.main()

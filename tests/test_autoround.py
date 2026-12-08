@@ -49,6 +49,7 @@ pkg = importlib.import_module(_PKG_NAME)
 w4_mod = importlib.import_module(f"{_PKG_NAME}.backends.w4a16_triton")
 w8_mod = importlib.import_module(f"{_PKG_NAME}.backends.w8a8_hip")
 patcher_mod = importlib.import_module(f"{_PKG_NAME}.patcher")
+loader_mod = importlib.import_module(f"{_PKG_NAME}.loader")
 quirks_mod = importlib.import_module(f"{_PKG_NAME}.quirks")
 encoder_mod = importlib.import_module(f"{_PKG_NAME}.encoder")
 nag_common = importlib.import_module(f"{_PKG_NAME}.nag.common")
@@ -632,6 +633,41 @@ class TestPatcherLifecycle(unittest.TestCase):
         self.assertIsNotNone(model.proj._merged_lora)
         mp.unpatch_model(unpatch_weights=True)
         self.assertIsNone(model.proj._merged_lora)
+
+    def test_loader_empty_init_w4_missing_qzeros_and_w8_missing_scale(self):
+        class _DummyDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(64, 32, bias=False)
+
+        class _DummyBase(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.diffusion_model = _DummyDM()
+
+        class _DummyCfg:
+            def set_inference_dtype(self, *_a):
+                pass
+
+            def get_model(self, *_a):
+                return _DummyBase()
+
+        sd_w4 = {
+            "lin.qweight": torch.zeros((8, 32), dtype=torch.int32),
+            "lin.scales": torch.ones((1, 32), dtype=torch.float32),
+        }
+        with mock.patch.object(loader_mod, "load_file", return_value=sd_w4), \
+             mock.patch.object(loader_mod.comfy.model_detection, "model_config_from_unet", return_value=_DummyCfg()):
+            base = loader_mod.load_autoround_base_model("/tmp/fake.safetensors", "fake_w4.safetensors")
+        self.assertIsInstance(base.diffusion_model.lin, patcher_mod.AutoRoundLinear)
+        self.assertTrue(torch.all(base.diffusion_model.lin.qlinear.qzeros == 0x77777777))
+        self.assertEqual(base.diffusion_model.lin.qlinear.scales.dtype, torch.bfloat16)
+
+        sd_w8_bad = {"lin.weight": torch.zeros((32, 64), dtype=torch.int8)}
+        with mock.patch.object(loader_mod, "load_file", return_value=sd_w8_bad), \
+             mock.patch.object(loader_mod.comfy.model_detection, "model_config_from_unet", return_value=_DummyCfg()):
+            with self.assertRaises(ValueError):
+                loader_mod.load_autoround_base_model("/tmp/fake.safetensors", "fake_w8.safetensors")
 
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm required")

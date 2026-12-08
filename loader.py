@@ -69,7 +69,6 @@ def load_autoround_base_model(model_path: str, model_name: str):
 
     w4_layers = {}
     w8_layers = {}
-    missing_qzeros = []
 
     for name, mod in list(diffusion_model.named_modules()):
         if not isinstance(mod, torch.nn.Linear):
@@ -140,12 +139,22 @@ def load_autoround_base_model(model_path: str, model_name: str):
                 out_features=mod.out_features,
                 group_size=group_size,
                 bias=has_bias,
+                empty_init=True,
             )
             qlinear._layer_name = name
+            qlinear.register_buffer("qweight", qw)
+            qlinear.register_buffer("scales", sc.to(torch.bfloat16))
+            if qzeros_key in sd:
+                qlinear.register_buffer("qzeros", sd[qzeros_key])
+            else:
+                qlinear.register_buffer(
+                    "qzeros",
+                    torch.full((num_groups, mod.out_features // 8), 0x77777777, dtype=torch.int32),
+                )
+            if f"{name}.bias" in sd:
+                qlinear.register_buffer("bias", sd[f"{name}.bias"].to(torch.bfloat16))
             setattr(parent, attr, AutoRoundLinear(qlinear))
             w4_layers[name] = qlinear
-            if qzeros_key not in sd:
-                missing_qzeros.append(name)
         elif f"{name}.weight" in sd and sd[f"{name}.weight"].dtype == torch.int8:
             qlinear = HipW8A8Linear(
                 in_features=mod.in_features,
@@ -159,22 +168,21 @@ def load_autoround_base_model(model_path: str, model_name: str):
     remapped_sd = {}
     for k, v in sd.items():
         prefix, sep, leaf = k.rpartition(".")
-        if sep and prefix in w4_layers and leaf in ("qweight", "qzeros", "scales", "bias"):
-            remapped_sd[f"{prefix}.qlinear.{leaf}"] = v
+        if sep and prefix in w4_layers and leaf in ("qweight", "qzeros", "scales", "bias", "g_idx"):
+            continue
         elif sep and prefix in w8_layers and leaf in ("weight", "weight_scale", "scales", "bias"):
             target_leaf = "weight_scale" if leaf in ("weight_scale", "scales") else leaf
             val = v.reshape(-1).to(torch.float32) if target_leaf == "weight_scale" else v
             remapped_sd[f"{prefix}.qlinear.{target_leaf}"] = val
-        elif sep and prefix in w4_layers and leaf == "g_idx":
-            continue
         elif leaf == "comfy_quant":
             continue
         else:
             remapped_sd[k] = v
 
     missing, unexpected = diffusion_model.load_state_dict(remapped_sd, strict=False, assign=True)
-    if missing_qzeros:
-        missing = [m for m in missing if not any(m == f"{n}.qlinear.qzeros" for n in missing_qzeros)]
+    if w4_layers:
+        w4_prefixes = tuple(f"{n}.qlinear." for n in w4_layers)
+        missing = [m for m in missing if not m.startswith(w4_prefixes)]
     if missing:
         print(f"[AutoRoundDiTLoader] Missing keys: {missing}")
     if unexpected:
@@ -183,15 +191,13 @@ def load_autoround_base_model(model_path: str, model_name: str):
     del sd, proxy_sd, remapped_sd
     gc.collect()
 
-    for name in missing_qzeros:
-        w4_layers[name].qzeros.fill_(0x77777777)
-
-    for qlinear in w4_layers.values():
-        qlinear.scales = qlinear.scales.to(torch.bfloat16)
-        if qlinear.bias is not None:
-            qlinear.bias = qlinear.bias.to(torch.bfloat16)
-
     for name, qlinear in w8_layers.items():
+        if qlinear.weight.is_meta:
+            raise ValueError(f"[AutoRoundDiTLoader] Missing int8 weight tensor for {name}")
+        if qlinear.weight_scale.is_meta:
+            raise ValueError(f"[AutoRoundDiTLoader] Missing weight_scale/scales tensor for int8 layer {name}")
+        if qlinear.bias is not None and qlinear.bias.is_meta:
+            qlinear.bias = None
         sc = qlinear.weight_scale.reshape(-1).to(torch.float32)
         if sc.numel() == 1:
             sc = sc.repeat(qlinear.out_features)
