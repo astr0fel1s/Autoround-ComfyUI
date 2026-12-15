@@ -1638,6 +1638,72 @@ class TestFusedOps(unittest.TestCase):
             got = dm.blocks[0](x.clone(), vec, freqs=None, mask=None)
         self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.998)
 
+    def test_ace_music_flash_vae_fused_ops_and_patch(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA/ROCm required")
+        import comfy.ops
+        from comfy.ldm.ace.music_flash_decoder import AceMusicFlashDecoder
+        import AutoRoundDiTLoader.seedvr2d as seedvr2d_mod
+
+        dev = torch.device("cuda:0")
+
+        # 1. fused_folded_snake 3D channelwise + 4D spectral (fp16 & fp32)
+        for dt in (torch.float16, torch.float32):
+            x3 = torch.randn((2, 64, 300), device=dev, dtype=dt) * 0.5
+            a3 = torch.randn((64,), device=dev, dtype=dt) * 0.5
+            ib3 = torch.randn((64,), device=dev, dtype=dt) * 0.5
+            ref3 = x3 + torch.sin(x3 * a3.view(1, -1, 1)).square() * ib3.view(1, -1, 1)
+            got3 = fused_ops.fused_folded_snake(x3, a3, ib3, channelwise=True)
+            self.assertLess((ref3.float() - got3.float()).abs().max().item(), 2e-3 if dt == torch.float16 else 1e-5)
+
+            x4 = torch.randn((1, 32, 17, 300), device=dev, dtype=dt) * 0.5
+            a4 = torch.randn((300,), device=dev, dtype=dt) * 0.5
+            ib4 = torch.randn((300,), device=dev, dtype=dt) * 0.5
+            ref4 = x4 + torch.sin(x4 * a4.view(1, 1, 1, -1)).square() * ib4.view(1, 1, 1, -1)
+            got4 = fused_ops.fused_folded_snake(x4, a4, ib4, channelwise=False)
+            self.assertLess((ref4.float() - got4.float()).abs().max().item(), 2e-3 if dt == torch.float16 else 1e-5)
+
+        # 2. fused_conv2d_small_cout (C_out=2, non-pow2 H/W, with and without bias)
+        xc = torch.randn((1, 64, 19, 301), device=dev, dtype=torch.float16) * 0.3
+        wc = torch.randn((2, 64, 7, 7), device=dev, dtype=torch.float16) * 0.1
+        bc = torch.randn((2,), device=dev, dtype=torch.float16) * 0.1
+        for b_use in (bc, None):
+            ref_c = F.conv2d(xc, wc, b_use, stride=(1, 1), padding=(3, 3))
+            got_c = fused_ops.fused_conv2d_small_cout(xc, wc, b_use, padding=(3, 3))
+            self.assertEqual(got_c.shape, ref_c.shape)
+            self.assertLess((ref_c.float() - got_c.float()).abs().max().item(), 5e-3)
+
+        # 3. SeedVR2DVAE patching AceMusicFlashDecoder (enabled=True vs enabled=False)
+        torch.manual_seed(42)
+        dec = AceMusicFlashDecoder(comfy.ops.disable_weight_init).to(device=dev, dtype=torch.float16).eval()
+        for p in dec.parameters():
+            p.data.normal_(0, 0.02)
+        for b in dec.buffers():
+            b.data.fill_(1.0)
+        win = torch.hann_window(4096, device=dev, dtype=torch.float32)
+        z = torch.randn((1, 128, 8), device=dev, dtype=torch.float16)
+
+        class _DummyVAE:
+            def __init__(self, fsm):
+                self.first_stage_model = fsm
+
+            def decode(self, z_in):
+                return self.first_stage_model.decode_chunk(z_in, win)
+
+            def clone(self):
+                return _DummyVAE(self.first_stage_model)
+
+        vae_wrap = _DummyVAE(dec)
+        node = seedvr2d_mod.SeedVR2DVAE()
+        vae_disabled = node.patch_vae(vae_wrap, enabled=False)[0]
+        vae_enabled = node.patch_vae(vae_wrap, enabled=True)[0]
+        with torch.no_grad():
+            out_off = vae_disabled.decode(z)
+            out_on = vae_enabled.decode(z)
+        cos = F.cosine_similarity(out_off.float().reshape(1, -1), out_on.float().reshape(1, -1)).item()
+        self.assertGreater(cos, 0.999)
+        self.assertFalse(dec._autoround_vae_fused_enabled)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -297,10 +297,115 @@ def _patch_seedvr2_vae_module(fsm) -> int:
     return patched
 
 
+def _patch_ace_music_decoder(fsm, enabled_attr: str = "_autoround_vae_fused_enabled") -> int:
+    if getattr(fsm, "_ace_music_decoder_hooked", False):
+        return 0
+
+    try:
+        from comfy.ldm.ace.music_flash_decoder import (
+            AceMusicFlashDecoder,
+            FoldedSnake,
+            SpectralBlock,
+        )
+    except ImportError:
+        return 0
+
+    if not isinstance(fsm, AceMusicFlashDecoder):
+        return 0
+
+    from .backends.fused_ops import fused_conv2d_small_cout, fused_folded_snake
+
+    patched = 0
+
+    for mod in fsm.modules():
+        if isinstance(mod, FoldedSnake):
+            orig_fwd = mod.forward
+            channelwise = len(mod.shape) == 3
+
+            def _snake_fwd(self, x, _orig=orig_fwd, _cw=channelwise):
+                if getattr(fsm, enabled_attr, False) and x.is_cuda:
+                    alpha = comfy.ops.cast_to_input(self.alpha, x, copy=False)
+                    inv_beta = comfy.ops.cast_to_input(self.inverse_beta, x, copy=False)
+                    return fused_folded_snake(x, alpha, inv_beta, channelwise=_cw)
+                return _orig(x)
+
+            mod.forward = types.MethodType(_snake_fwd, mod)
+            patched += 1
+
+        elif isinstance(mod, SpectralBlock):
+            orig_fwd = mod.forward
+
+            def _spectral_fwd(self, x, _orig=orig_fwd):
+                if getattr(fsm, enabled_attr, False) and x.is_cuda:
+                    x_in = x.contiguous() if x.is_contiguous(memory_format=torch.channels_last) else x
+                    h = self.act(x_in)
+                    h = self.conv1(h)
+                    h = self.act(h)
+                    out = self.transposed_conv(h)
+                    del h
+                    sc = self.projection(x_in)
+                    if self.stride != (1, 1):
+                        sc = F.interpolate(sc, scale_factor=self.stride, mode="nearest")
+                    out.add_(sc)
+                    del sc
+                    return out
+                return _orig(x)
+
+            mod.forward = types.MethodType(_spectral_fwd, mod)
+            patched += 1
+
+    out_conv = getattr(fsm, "output_conv", None)
+    if out_conv is not None and hasattr(out_conv, "_conv_forward"):
+        orig_conv_fwd = out_conv._conv_forward
+
+        def _out_conv_fwd(self, input, weight, bias, _orig=orig_conv_fwd):
+            if (
+                getattr(fsm, enabled_attr, False)
+                and input.is_cuda
+                and tuple(self.stride) == (1, 1)
+                and tuple(self.dilation) == (1, 1)
+                and self.groups == 1
+                and weight.shape[0] <= 8
+            ):
+                return fused_conv2d_small_cout(input, weight, bias, padding=tuple(self.padding))
+            return _orig(input, weight, bias)
+
+        out_conv._conv_forward = types.MethodType(_out_conv_fwd, out_conv)
+        patched += 1
+
+    orig_decode_chunk = fsm.decode_chunk
+
+    def _fast_decode_chunk(self, z, window, _orig=orig_decode_chunk):
+        if not (getattr(fsm, enabled_attr, False) and z.is_cuda):
+            return _orig(z, window)
+        b, _, frames = z.shape
+        h = self.bottleneck_block(z).reshape(b, 1024, 8, frames).transpose(2, 3).contiguous()
+        pre = self.pre_split_block(h)
+        del h
+        audio = []
+        for channel in pre.chunk(2, dim=1):
+            ch = channel.contiguous()
+            stream_out = self.decoder_stream(ch)
+            del ch
+            real, imag = self.output_conv(stream_out).float().unbind(1)
+            del stream_out
+            spec = F.pad(torch.complex(real, imag).transpose(1, 2), (0, 0, 0, 1))
+            audio.append(torch.istft(spec, 4096, 480, window=window, length=frames * 1920 + 240)[:, :frames * 1920])
+        del pre
+        return torch.stack(audio, dim=1)
+
+    fsm.decode_chunk = types.MethodType(_fast_decode_chunk, fsm)
+    patched += 1
+
+    fsm._ace_music_decoder_hooked = True
+    return patched
+
+
 class SeedVR2DVAE:
     DESCRIPTION = (
         "Applies fused Triton Norm+SiLU across SeedVR2, Wan/Qwen2D (Anima), and SD/Flux VAEs, "
-        "plus 3D->Conv2d fast-path patching for SeedVR2 VideoAutoencoderKLWrapper without mutating sibling branches."
+        "3D->Conv2d fast-path patching for SeedVR2 VideoAutoencoderKLWrapper, and fused NCHW "
+        "FoldedSnake + zero-workspace output Conv2d for ACE Music Flash Audio VAE."
     )
 
     @classmethod
@@ -312,7 +417,7 @@ class SeedVR2DVAE:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Enable SeedVR2 2D Conv2d fast path and fused Triton GroupNorm/RMSNorm + SiLU across supported VAEs.",
+                        "tooltip": "Enable SeedVR2 2D Conv2d fast path, fused Triton GroupNorm/RMSNorm + SiLU across supported VAEs, and ACE Music Flash Audio VAE fast path.",
                     },
                 ),
             }
@@ -351,8 +456,12 @@ class SeedVR2DVAE:
             attr_name = "_autoround_vae_fused_enabled"
             if not hasattr(fsm, attr_name):
                 setattr(fsm, attr_name, False)
+            ace_count = _patch_ace_music_decoder(fsm, enabled_attr=attr_name)
             norm_count = patch_vae_fused_norms(fsm, enabled_attr=attr_name)
-            if norm_count > 0:
+            if ace_count > 0:
+                fsm._autoround_vae_norm_hooked = True
+                print(f"[AutoRoundFusedVAE] Hooked {ace_count} fast-path modules on {type(fsm).__name__}")
+            elif norm_count > 0:
                 fsm._autoround_vae_norm_hooked = True
                 print(f"[AutoRoundFusedVAE] Hooked {norm_count} fused Norm+SiLU layers on {type(fsm).__name__}")
             elif not getattr(fsm, "_autoround_vae_norm_hooked", False):

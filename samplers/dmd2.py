@@ -6,17 +6,35 @@ import comfy.samplers
 import comfy.k_diffusion.sampling as k_sampling
 
 
-def _is_flow_model(model) -> bool:
+def _get_model_sampling(model):
     cur = model
     for _ in range(6):
         ms = getattr(cur, "model_sampling", None)
         if ms is not None:
-            return isinstance(ms, comfy.model_sampling.CONST)
+            return ms
         nxt = getattr(cur, "inner_model", None) or getattr(cur, "model", None)
         if nxt is None or nxt is cur:
             break
         cur = nxt
-    return False
+    return None
+
+
+def _is_flow_model(model) -> bool:
+    return isinstance(_get_model_sampling(model), comfy.model_sampling.CONST)
+
+
+def _get_sigma_max(model, sigmas) -> float:
+    sig0 = float(sigmas[0].item()) if len(sigmas) > 0 else 0.0
+    ms = _get_model_sampling(model)
+    ms_max = getattr(ms, "sigma_max", None) if ms is not None else None
+    if ms_max is not None:
+        try:
+            ms_max_f = float(ms_max.item() if isinstance(ms_max, torch.Tensor) else ms_max)
+            if ms_max_f > 0.0:
+                return max(ms_max_f, sig0, 1e-6)
+        except (TypeError, ValueError):
+            pass
+    return max(sig0, 1e-6) if len(sigmas) > 0 else 1.0
 
 
 @torch.no_grad()
@@ -40,7 +58,7 @@ def sample_dmd2_flow(
 
     is_flow = _is_flow_model(model)
     s_in = x.new_ones([x.shape[0]])
-    sigma_max = max(float(sigmas[0].item()), 1e-6) if len(sigmas) > 0 else 1.0
+    sigma_max = _get_sigma_max(model, sigmas)
 
     for i in trange(len(sigmas) - 1, disable=disable):
         sigma_cur = sigmas[i]
@@ -71,7 +89,7 @@ def sample_dmd2_flow(
 
         # Sigma-aware taper: keep stochastic cleanup on mid-sigmas, lock deterministic Euler on final hop
         next_norm = float(sigma_next.item()) / sigma_max
-        if (len(sigmas) >= 4 and i >= len(sigmas) - 3) or next_norm <= 0.10:
+        if (len(sigmas) >= 4 and i >= len(sigmas) - 3 and next_norm <= 0.35) or next_norm <= 0.10:
             step_eta = 0.0
         else:
             step_eta = eta * min(1.0, (next_norm - 0.10) / 0.25)

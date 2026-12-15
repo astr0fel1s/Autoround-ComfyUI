@@ -3641,3 +3641,204 @@ def patch_vae_fused_norms(vae_module, enabled_attr: str | None = None) -> int:
                 patched += 1
 
     return patched
+
+
+@triton.jit
+def _folded_snake_lastdim_kernel(
+    x_ptr,
+    a_ptr,
+    ib_ptr,
+    out_ptr,
+    n_cols,
+    stride_xr,
+    stride_or,
+    BLOCK_W: tl.constexpr,
+):
+    pid_w = tl.program_id(0)
+    pid_r = tl.program_id(1)
+    offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+    mask = offs < n_cols
+    xf = tl.load(x_ptr + pid_r * stride_xr + offs, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    ib = tl.load(ib_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    s = tl.sin(xf * a)
+    out = xf + (s * s) * ib
+    tl.store(out_ptr + pid_r * stride_or + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _folded_snake_channelwise_kernel(
+    x_ptr,
+    a_ptr,
+    ib_ptr,
+    out_ptr,
+    n_channels,
+    n_len,
+    stride_xbc,
+    stride_obc,
+    BLOCK_L: tl.constexpr,
+):
+    pid_l = tl.program_id(0)
+    pid_bc = tl.program_id(1)
+    offs = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
+    mask = offs < n_len
+    c = pid_bc % n_channels
+    xf = tl.load(x_ptr + pid_bc * stride_xbc + offs, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + c).to(tl.float32)
+    ib = tl.load(ib_ptr + c).to(tl.float32)
+    s = tl.sin(xf * a)
+    out = xf + (s * s) * ib
+    tl.store(out_ptr + pid_bc * stride_obc + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def fused_folded_snake(
+    x: torch.Tensor,
+    alpha: torch.Tensor,
+    inverse_beta: torch.Tensor,
+    channelwise: bool = False,
+) -> torch.Tensor:
+    """Single-pass Triton FoldedSnake: x + sin(x * alpha)^2 * inverse_beta."""
+    if not x.is_cuda or x.numel() == 0:
+        shape = (1, -1, 1) if channelwise else (1, 1, 1, -1)
+        y = x * alpha.to(device=x.device, dtype=x.dtype).view(shape)
+        return y.sin_().square_().mul_(inverse_beta.to(device=x.device, dtype=x.dtype).view(shape)).add_(x)
+
+    a_c = alpha.to(device=x.device, dtype=x.dtype).contiguous().reshape(-1)
+    ib_c = inverse_beta.to(device=x.device, dtype=x.dtype).contiguous().reshape(-1)
+
+    if channelwise:
+        x_c = x.contiguous()
+        b, c, l = x_c.shape
+        x_2d = x_c.reshape(b * c, l)
+        out = torch.empty_like(x_c)
+        out_2d = out.reshape(b * c, l)
+        block_l = 256
+        grid = (triton.cdiv(l, block_l), b * c)
+        _folded_snake_channelwise_kernel[grid](
+            x_2d, a_c, ib_c, out_2d,
+            c, l, x_2d.stride(0), out_2d.stride(0),
+            BLOCK_L=block_l, num_warps=4,
+        )
+        return out
+
+    x_c = x.contiguous()
+    w = x_c.shape[-1]
+    n_rows = x_c.numel() // w
+    x_2d = x_c.reshape(n_rows, w)
+    out = torch.empty_like(x_c)
+    out_2d = out.reshape(n_rows, w)
+    block_w = 256
+    grid = (triton.cdiv(w, block_w), n_rows)
+    _folded_snake_lastdim_kernel[grid](
+        x_2d, a_c, ib_c, out_2d,
+        w, x_2d.stride(0), out_2d.stride(0),
+        BLOCK_W=block_w, num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _conv2d_cout2_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    H,
+    W,
+    H_OUT,
+    W_OUT,
+    stride_xb,
+    stride_xc,
+    stride_xh,
+    stride_ob,
+    stride_oc,
+    stride_oh,
+    C_IN: tl.constexpr,
+    KH: tl.constexpr,
+    KW: tl.constexpr,
+    PAD_H: tl.constexpr,
+    PAD_W: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    pid_w = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_b = tl.program_id(2)
+
+    w_offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+    w_mask = w_offs < W_OUT
+
+    acc0 = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_W,), dtype=tl.float32)
+
+    w_c1_off: tl.constexpr = C_IN * KH * KW
+    x_b_ptr = x_ptr + pid_b * stride_xb
+
+    for ky in range(KH):
+        ih = pid_h + ky - PAD_H
+        if (ih >= 0) & (ih < H):
+            x_bh_ptr = x_b_ptr + ih * stride_xh
+            for c in range(C_IN):
+                x_row_ptr = x_bh_ptr + c * stride_xc
+                w_base = c * (KH * KW) + ky * KW
+                for kx in range(KW):
+                    iw = w_offs + kx - PAD_W
+                    xv = tl.load(
+                        x_row_ptr + iw,
+                        mask=w_mask & (iw >= 0) & (iw < W),
+                        other=0.0,
+                    ).to(tl.float32)
+                    w0 = tl.load(w_ptr + w_base + kx).to(tl.float32)
+                    w1 = tl.load(w_ptr + w_c1_off + w_base + kx).to(tl.float32)
+                    acc0 += xv * w0
+                    acc1 += xv * w1
+
+    if HAS_BIAS:
+        acc0 += tl.load(b_ptr + 0).to(tl.float32)
+        acc1 += tl.load(b_ptr + 1).to(tl.float32)
+
+    out_bh_ptr = out_ptr + pid_b * stride_ob + pid_h * stride_oh
+    tl.store(out_bh_ptr + w_offs, acc0.to(out_ptr.dtype.element_ty), mask=w_mask)
+    tl.store(out_bh_ptr + stride_oc + w_offs, acc1.to(out_ptr.dtype.element_ty), mask=w_mask)
+
+
+def fused_conv2d_small_cout(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    padding: tuple[int, int] = (0, 0),
+) -> torch.Tensor:
+    """Zero-workspace NCHW Triton 2D conv for small C_out (specialized C_out==2)."""
+    if (
+        not x.is_cuda
+        or x.ndim != 4
+        or weight.ndim != 4
+        or weight.shape[0] != 2
+        or weight.shape[1] != x.shape[1]
+    ):
+        return F.conv2d(x, weight, bias, stride=(1, 1), padding=padding)
+
+    x_c = x.contiguous()
+    w_c = weight.to(device=x_c.device, dtype=x_c.dtype).contiguous()
+    b_c = bias.to(device=x_c.device, dtype=x_c.dtype).contiguous() if bias is not None else w_c
+
+    b, c_in, h, w = x_c.shape
+    c_out, _, kh, kw = w_c.shape
+    pad_h, pad_w = int(padding[0]), int(padding[1])
+    h_out = h + 2 * pad_h - kh + 1
+    w_out = w + 2 * pad_w - kw + 1
+    if h_out <= 0 or w_out <= 0:
+        return F.conv2d(x_c, w_c, bias, stride=(1, 1), padding=padding)
+
+    out = torch.empty((b, c_out, h_out, w_out), device=x_c.device, dtype=x_c.dtype)
+    block_w = 256
+    grid = (triton.cdiv(w_out, block_w), h_out, b)
+    _conv2d_cout2_kernel[grid](
+        x_c, w_c, b_c, out,
+        h, w, h_out, w_out,
+        x_c.stride(0), x_c.stride(1), x_c.stride(2),
+        out.stride(0), out.stride(1), out.stride(2),
+        C_IN=c_in, KH=kh, KW=kw, PAD_H=pad_h, PAD_W=pad_w,
+        HAS_BIAS=(bias is not None), BLOCK_W=block_w, num_warps=4,
+    )
+    return out

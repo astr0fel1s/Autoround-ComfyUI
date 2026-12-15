@@ -1898,6 +1898,73 @@ class TestSamplersAndNoise(unittest.TestCase):
             else:
                 self.assertTrue(torch.allclose(prev_seen, raw_outputs[idx - 1]))
 
+    def test_dmd2_and_foveated_sigma_max_and_4step_eta_taper(self):
+        fov_mod = importlib.import_module(f"{_PKG_NAME}.samplers.foveated")
+        ms_flow = comfy.model_sampling.ModelSamplingDiscreteFlow()
+
+        class _FlowModel:
+            def __init__(self, target):
+                self.model_sampling = ms_flow
+                self.target = target
+
+            def __call__(self, x_in, s_in, **kw):
+                return self.target
+
+        # 1. _get_sigma_max uses model_sampling.sigma_max on Pass-2 schedules and falls back when absent
+        pass2_sigs = torch.tensor([0.71, 0.56, 0.0])
+        self.assertAlmostEqual(
+            dmd2_mod._get_sigma_max(_FlowModel(torch.zeros((1, 4, 8, 8))), pass2_sigs),
+            1.0,
+            places=5,
+        )
+        self.assertAlmostEqual(
+            dmd2_mod._get_sigma_max(SimpleNamespace(), pass2_sigs),
+            0.71,
+            places=5,
+        )
+
+        # 2. On 4-step high-shift schedules, next_norm=0.625 (>0.35) keeps eta alive on i=2;
+        #    on linear 4-step [1.0, 0.75, 0.5, 0.25, 0.0], next_norm=0.25 (<=0.35) locks i=2 to Euler.
+        high_shift_4 = torch.tensor([1.0, 0.9375, 0.8333, 0.625, 0.0])
+        linear_4 = torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0])
+        x0 = torch.randn((1, 4, 8, 8))
+        fm = _FlowModel(torch.zeros_like(x0))
+
+        for sampler_fn in (dmd2_mod.sample_dmd2_flow, fov_mod.sample_foveated_flow):
+            calls = [0]
+
+            def _noise(s0, s1):
+                calls[0] += 1
+                return torch.zeros_like(x0)
+
+            kwargs = {"eta": 0.45, "disable": True, "noise_sampler": _noise}
+            if sampler_fn is fov_mod.sample_foveated_flow:
+                kwargs.update({"fovea_detail": 0.0, "fovea_eta": 0.0, "multistep_order": 0.0})
+
+            calls[0] = 0
+            sampler_fn(fm, x0.clone(), high_shift_4, **kwargs)
+            self.assertEqual(calls[0], 3)
+
+            calls[0] = 0
+            sampler_fn(fm, x0.clone(), linear_4, **kwargs)
+            self.assertEqual(calls[0], 2)
+
+        # 3. On Pass-2 [0.71, 0.56, 0.0] with sigma_max=1.0, fovea_detail=0.35 fires (0.71, 0.56 in [0.04, 0.78])
+        target = torch.zeros((1, 4, 16, 16))
+        target[:, :, :, :8] = 2.0
+        fm_p2 = _FlowModel(target)
+        out_off = fov_mod.sample_foveated_flow(
+            fm_p2, x0_p2 := torch.zeros((1, 4, 16, 16)), pass2_sigs,
+            eta=0.0, fovea_detail=0.0, fovea_eta=0.0, multistep_order=0.0,
+            fovea_spatial_weight=0.25, disable=True,
+        )
+        out_on = fov_mod.sample_foveated_flow(
+            fm_p2, x0_p2.clone(), pass2_sigs,
+            eta=0.0, fovea_detail=0.35, fovea_eta=0.0, multistep_order=0.0,
+            fovea_spatial_weight=0.25, disable=True,
+        )
+        self.assertFalse(torch.allclose(out_off, out_on))
+
     def test_foveated_higs_localization_raw_no_feedback_5d_and_compat(self):
         class _HiGSPatcher:
             def __init__(self):

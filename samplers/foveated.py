@@ -5,7 +5,7 @@ import comfy.samplers
 import comfy.k_diffusion.sampling as k_sampling
 from comfy_api.latest import IO
 
-from .dmd2 import _is_flow_model
+from .dmd2 import _get_sigma_max, _is_flow_model
 
 try:
     from ..guidance.higs import AttnSaliencyScope, _gaussian_blur_2d, compute_fovea_mask
@@ -44,7 +44,7 @@ def sample_foveated_flow(
 
     is_flow = _is_flow_model(model)
     s_in = x.new_ones([x.shape[0]])
-    sigma_max = max(float(sigmas[0].item()), 1e-6) if len(sigmas) > 0 else 1.0
+    sigma_max = _get_sigma_max(model, sigmas)
 
     prev_denoised = None
     prev_sigma = None
@@ -134,7 +134,7 @@ def sample_foveated_flow(
                 eps_hat = (x - d_step) / sigma_cur
 
             next_norm = float(sigma_next.item()) / sigma_max
-            if (len(sigmas) >= 4 and i >= len(sigmas) - 3) or next_norm <= 0.10:
+            if (len(sigmas) >= 4 and i >= len(sigmas) - 3 and next_norm <= 0.35) or next_norm <= 0.10:
                 base_eta = 0.0
             else:
                 base_eta = eta * min(1.0, (next_norm - 0.10) / 0.25)
