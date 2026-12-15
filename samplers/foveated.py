@@ -31,6 +31,8 @@ def sample_foveated_flow(
     fovea_blur_passes: int = 2,
     fovea_spatial_weight: float = 0.25,
     fovea_attn_weight: float = 0.0,
+    fovea_mask: torch.Tensor | None = None,
+    fovea_mask_weight: float = 0.0,
 ):
     extra_args = {} if extra_args is None else extra_args
     if noise_sampler is None:
@@ -78,7 +80,12 @@ def sample_foveated_flow(
             cur_sigma_f = float(sigma_cur.item())
             s_norm = cur_sigma_f / sigma_max
 
-            if prev_denoised is not None or fovea_spatial_weight > 0.0 or (fovea_attn_weight > 0.0 and attn_sal is not None):
+            if (
+                prev_denoised is not None
+                or fovea_spatial_weight > 0.0
+                or (fovea_attn_weight > 0.0 and attn_sal is not None)
+                or (fovea_mask is not None and fovea_mask_weight > 0.0)
+            ):
                 m_cur = compute_fovea_mask(
                     denoised,
                     prev_denoised,
@@ -86,6 +93,8 @@ def sample_foveated_flow(
                     spatial_weight=fovea_spatial_weight,
                     attn_saliency=attn_sal,
                     attn_weight=fovea_attn_weight,
+                    semantic_mask=fovea_mask,
+                    semantic_weight=fovea_mask_weight,
                 )
                 fovea_ema = m_cur if fovea_ema is None else (0.65 * m_cur + 0.35 * fovea_ema)
 
@@ -291,12 +300,26 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                         "or custom for manual knobs."
                     ),
                 ),
+                IO.Mask.Input(
+                    "fovea_mask",
+                    optional=True,
+                    tooltip="Optional semantic focus mask (e.g. from AutoRound SAMTok-v2 Regions) blended into the fovea mask.",
+                ),
+                IO.Float.Input(
+                    "fovea_mask_weight",
+                    default=0.50,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    tooltip="Blend weight of semantic fovea_mask vs dynamic fovea mask (0.0 = ignore mask, 1.0 = pure mask).",
+                ),
             ],
             outputs=[IO.Sampler.Output()],
         )
 
     @classmethod
-    def execute(cls, preset) -> IO.NodeOutput:
+    def execute(cls, preset, fovea_mask=None, fovea_mask_weight: float = 0.50) -> IO.NodeOutput:
         preset_name = preset.get("preset", "ode") if isinstance(preset, dict) else str(preset)
         if preset_name in _NODE_PRESETS:
             eta, fovea_detail, fovea_eta, multistep_order = _NODE_PRESETS[preset_name]
@@ -324,6 +347,8 @@ class SamplerFoveatedFlow(IO.ComfyNode):
                     "fovea_blur_passes": fovea_blur_passes,
                     "fovea_spatial_weight": fovea_spatial_weight,
                     "fovea_attn_weight": fovea_attn_weight,
+                    "fovea_mask": fovea_mask,
+                    "fovea_mask_weight": float(fovea_mask_weight) if fovea_mask is not None else 0.0,
                 },
             )
         )

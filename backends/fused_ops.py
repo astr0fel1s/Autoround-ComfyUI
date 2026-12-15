@@ -2977,17 +2977,308 @@ def install_seedvr2_dit_hooks() -> bool:
     return True
 
 
+@triton.jit
+def _pair_act_quant_single_pass_kernel(
+    a_ptr, b_ptr, x_int8_ptr, x_sc_ptr, bf16_ptr,
+    M_valid, K, stride_am, stride_bm, stride_qm, stride_bfm,
+    MODE: tl.constexpr,
+    RETURN_BF16: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """MODE=0: a * sigmoid(b); MODE=1: silu(a) * b."""
+    row = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask = offs_k < K
+    q_row_ptr = x_int8_ptr + row * stride_qm
+
+    if row < M_valid:
+        af = tl.load(a_ptr + row * stride_am + offs_k, mask=mask, other=0.0).to(tl.float32)
+        bf = tl.load(b_ptr + row * stride_bm + offs_k, mask=mask, other=0.0).to(tl.float32)
+        if MODE == 0:
+            vals = af * tl.sigmoid(bf)
+        else:
+            vals = (af * tl.sigmoid(af)) * bf
+        vals = tl.where(mask, vals, 0.0)
+
+        if RETURN_BF16:
+            tl.store(bf16_ptr + row * stride_bfm + offs_k, vals.to(bf16_ptr.dtype.element_ty), mask=mask)
+
+        row_max = tl.max(tl.abs(vals), axis=0)
+        scale = tl.maximum(row_max / 127.0, 1e-8)
+        inv_scale = 1.0 / scale
+        tl.store(x_sc_ptr + row, scale)
+
+        scaled = vals * inv_scale
+        rounded = tl.where(scaled >= 0.0, scaled + 0.5, scaled - 0.5).to(tl.int32)
+        q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
+        tl.store(q_row_ptr + offs_k, q, mask=mask)
+    else:
+        tl.store(q_row_ptr + offs_k, tl.zeros((BLOCK_K,), dtype=tl.int8), mask=mask)
+
+
+@triton.jit
+def _pair_act_quant_multi_pass_kernel(
+    a_ptr, b_ptr, x_int8_ptr, x_sc_ptr, bf16_ptr,
+    M_valid, K, stride_am, stride_bm, stride_qm, stride_bfm,
+    MODE: tl.constexpr,
+    RETURN_BF16: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    q_row_ptr = x_int8_ptr + row * stride_qm
+    if row >= M_valid:
+        for k_start in range(0, K, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            tl.store(q_row_ptr + offs_k, tl.zeros((BLOCK_K,), dtype=tl.int8), mask=offs_k < K)
+        return
+
+    row_max = 0.0
+    for k_start in range(0, K, BLOCK_K):
+        offs_k = k_start + tl.arange(0, BLOCK_K)
+        mask = offs_k < K
+        af = tl.load(a_ptr + row * stride_am + offs_k, mask=mask, other=0.0).to(tl.float32)
+        bf = tl.load(b_ptr + row * stride_bm + offs_k, mask=mask, other=0.0).to(tl.float32)
+        vals = (af * tl.sigmoid(bf)) if MODE == 0 else ((af * tl.sigmoid(af)) * bf)
+        vals = tl.where(mask, vals, 0.0)
+        if RETURN_BF16:
+            tl.store(bf16_ptr + row * stride_bfm + offs_k, vals.to(bf16_ptr.dtype.element_ty), mask=mask)
+        row_max = tl.maximum(row_max, tl.max(tl.abs(vals), axis=0))
+
+    scale = tl.maximum(row_max / 127.0, 1e-8)
+    inv_scale = 1.0 / scale
+    tl.store(x_sc_ptr + row, scale)
+
+    for k_start in range(0, K, BLOCK_K):
+        offs_k = k_start + tl.arange(0, BLOCK_K)
+        mask = offs_k < K
+        if RETURN_BF16:
+            vals = tl.load(bf16_ptr + row * stride_bfm + offs_k, mask=mask, other=0.0).to(tl.float32)
+        else:
+            af = tl.load(a_ptr + row * stride_am + offs_k, mask=mask, other=0.0).to(tl.float32)
+            bf = tl.load(b_ptr + row * stride_bm + offs_k, mask=mask, other=0.0).to(tl.float32)
+            vals = (af * tl.sigmoid(bf)) if MODE == 0 else ((af * tl.sigmoid(af)) * bf)
+        scaled = vals * inv_scale
+        rounded = tl.where(scaled >= 0.0, scaled + 0.5, scaled - 0.5).to(tl.int32)
+        q = tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
+        tl.store(q_row_ptr + offs_k, q, mask=mask)
+
+
+def _run_pair_act_quant(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    mode: int,
+    return_bf16: bool = False,
+    M_pad: int | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    K = a.shape[-1]
+    a_2d = a.reshape(-1, K)
+    b_2d = b.reshape(-1, K)
+    if not a_2d.is_contiguous():
+        a_2d = a_2d.contiguous()
+    if not b_2d.is_contiguous():
+        b_2d = b_2d.contiguous()
+    M = a_2d.shape[0]
+    dev = a_2d.device
+    rows = M_pad if (M_pad is not None and M_pad > M) else M
+    bf_dtype = out_dtype or a.dtype
+    x_int8 = torch.empty((rows, K), device=dev, dtype=torch.int8)
+    x_sc = torch.empty((M,), device=dev, dtype=torch.float32)
+    x_bf16 = torch.empty((M, K), device=dev, dtype=bf_dtype) if return_bf16 else None
+    bf_ptr = x_bf16 if x_bf16 is not None else a_2d
+    bf_stride = x_bf16.stride(0) if x_bf16 is not None else 0
+
+    if K <= 8192:
+        block_k = max(256, triton.next_power_of_2(K))
+        num_warps = 8 if block_k >= 8192 else 4
+        _pair_act_quant_single_pass_kernel[(rows,)](
+            a_2d, b_2d, x_int8, x_sc, bf_ptr,
+            M, K, a_2d.stride(0), b_2d.stride(0), x_int8.stride(0), bf_stride,
+            MODE=mode,
+            RETURN_BF16=return_bf16,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+        )
+    else:
+        _pair_act_quant_multi_pass_kernel[(rows,)](
+            a_2d, b_2d, x_int8, x_sc, bf_ptr,
+            M, K, a_2d.stride(0), b_2d.stride(0), x_int8.stride(0), bf_stride,
+            MODE=mode,
+            RETURN_BF16=return_bf16,
+            BLOCK_K=2048,
+            num_warps=4,
+        )
+    return x_int8, x_sc, x_bf16
+
+
+def sigmoid_mul_quant_int8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    return_bf16: bool = False,
+    M_pad: int | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    return _run_pair_act_quant(x, gate, 0, return_bf16=return_bf16, M_pad=M_pad, out_dtype=out_dtype)
+
+
+def swiglu_quant_int8(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    return_bf16: bool = False,
+    M_pad: int | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    return _run_pair_act_quant(gate, up, 1, return_bf16=return_bf16, M_pad=M_pad, out_dtype=out_dtype)
+
+
+def _patch_krea2_blocks(dm):
+    import torch.nn.functional as F
+    from comfy.ldm.flux.math import apply_rope
+    from comfy.ldm.krea2.model import AttentionTensorContainer
+    from comfy.ldm.modules.attention import optimized_attention_masked
+    import comfy.model_management
+    from ..patcher import AutoRoundLinear
+
+    for block in dm.blocks:
+        if getattr(block.forward, "_autoround_fused_patched", False):
+            continue
+        orig_forward = block.forward
+
+        def _make_krea2_fused(blk, orig_fn):
+            def _fused_forward(x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}):
+                t_patches = transformer_options.get("patches", {}) if isinstance(transformer_options, dict) else {}
+                if (
+                    not _AUTOROUND_FUSED_OPS
+                    or not x.is_cuda
+                    or comfy.model_management.in_training
+                    or timestep_zero_index is not None
+                    or ("block_index" in transformer_options and ("attn1_patch" in t_patches or "attn1_output_patch" in t_patches))
+                ):
+                    return orig_fn(x, vec, freqs, mask, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+
+                B, L, _ = x.shape
+                M = B * L
+                attn = blk.attn
+                qkv_lins = (attn.wq, attn.wk, attn.wv, attn.gate)
+                can_qkv = all(isinstance(lin, AutoRoundLinear) and lin.can_use_prequant(M, True) for lin in qkv_lins)
+                if not can_qkv:
+                    return orig_fn(x, vec, freqs, mask, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
+
+                prescale, preshift, pregate, postscale, postshift, postgate = blk.mod(vec)
+                orig_shape = x.shape[:-1]
+
+                # 1. Fused prenorm + AdaLN + 1x INT8 quant shared across wq, wk, wv, gate
+                nw1 = comfy.model_management.cast_to(blk.prenorm.scale, dtype=torch.float32, device=x.device) + 1.0
+                any_bf16 = any(lin.needs_prequant_bf16(M, True) for lin in qkv_lins)
+                m_pad = next((p for p in (lin.get_m_pad(M) for lin in qkv_lins) if p is not None), None)
+                x_int8, x_sc, x_bf16 = rms_adaln_quant_int8(
+                    x, nw1, prescale, preshift,
+                    eps=blk.prenorm.eps, return_bf16=any_bf16, M_pad=m_pad, out_dtype=x.dtype,
+                )
+                q = attn.wq.forward_prequant(x_int8, x_sc, x_bf16, orig_shape, x.dtype)
+                k = attn.wk.forward_prequant(x_int8, x_sc, x_bf16, orig_shape, x.dtype)
+                v = attn.wv.forward_prequant(x_int8, x_sc, x_bf16, orig_shape, x.dtype)
+                gate = attn.gate.forward_prequant(x_int8, x_sc, x_bf16, orig_shape, x.dtype)
+                del x_int8, x_sc, x_bf16
+
+                heads, kvheads, head_dim = attn.heads, attn.kvheads, attn.headdim
+                q = q.view(B, L, heads, head_dim).transpose(1, 2)
+                k = k.view(B, L, kvheads, head_dim).transpose(1, 2)
+                v = v.view(B, L, kvheads, head_dim).transpose(1, 2)
+                q, k = attn.qknorm(q, k)
+                if freqs is not None:
+                    q, k = apply_rope(q, k, freqs)
+                if kvheads != heads:
+                    rep = heads // kvheads
+                    k = k.repeat_interleave(rep, dim=1)
+                    v = v.repeat_interleave(rep, dim=1)
+                out = optimized_attention_masked(
+                    AttentionTensorContainer(q),
+                    AttentionTensorContainer(k),
+                    AttentionTensorContainer(v),
+                    heads,
+                    mask=mask,
+                    skip_reshape=True,
+                    preferred_attention=attn.comfy_attention,
+                    transformer_options=transformer_options,
+                )
+                del q, k, v
+
+                # 2. Fused sigmoid(gate) * out + INT8 quant -> attn.wo
+                wo = attn.wo
+                if isinstance(wo, AutoRoundLinear) and wo.can_use_prequant(M, True):
+                    o_int8, o_sc, o_bf16 = sigmoid_mul_quant_int8(
+                        out, gate,
+                        return_bf16=wo.needs_prequant_bf16(M, True),
+                        M_pad=wo.get_m_pad(M),
+                        out_dtype=x.dtype,
+                    )
+                    del out, gate
+                    attn_out = wo.forward_prequant(o_int8, o_sc, o_bf16, orig_shape, x.dtype)
+                    del o_int8, o_sc, o_bf16
+                else:
+                    attn_out = wo(out * F.sigmoid(gate))
+                    del out, gate
+
+                # 3. Fused residual(x, attn_out, pregate) + postnorm + AdaLN + 1x INT8 quant -> mlp.gate, mlp.up
+                mlp = blk.mlp
+                mlp_lins = (mlp.gate, mlp.up)
+                if all(isinstance(lin, AutoRoundLinear) and lin.can_use_prequant(M, True) for lin in mlp_lins):
+                    nw2 = comfy.model_management.cast_to(blk.postnorm.scale, dtype=torch.float32, device=x.device) + 1.0
+                    any_m_bf16 = any(lin.needs_prequant_bf16(M, True) for lin in mlp_lins)
+                    m_pad2 = next((p for p in (lin.get_m_pad(M) for lin in mlp_lins) if p is not None), None)
+                    m_int8, m_sc, m_bf16 = res_rms_adaln_quant_int8(
+                        x, attn_out, pregate, nw2, postscale, postshift,
+                        eps=blk.postnorm.eps, return_bf16=any_m_bf16, M_pad=m_pad2, out_dtype=x.dtype,
+                    )
+                    del attn_out
+                    g_out = mlp.gate.forward_prequant(m_int8, m_sc, m_bf16, orig_shape, x.dtype)
+                    u_out = mlp.up.forward_prequant(m_int8, m_sc, m_bf16, orig_shape, x.dtype)
+                    del m_int8, m_sc, m_bf16
+                else:
+                    x = x + pregate * attn_out
+                    del attn_out
+                    post = (1 + postscale) * blk.postnorm(x) + postshift
+                    g_out = mlp.gate(post)
+                    u_out = mlp.up(post)
+                    del post
+
+                # 4. Fused SwiGLU + INT8 quant -> mlp.down + in-place gated residual
+                down = mlp.down
+                if isinstance(down, AutoRoundLinear) and down.can_use_prequant(M, True):
+                    d_int8, d_sc, d_bf16 = swiglu_quant_int8(
+                        g_out, u_out,
+                        return_bf16=down.needs_prequant_bf16(M, True),
+                        M_pad=down.get_m_pad(M),
+                        out_dtype=x.dtype,
+                    )
+                    del g_out, u_out
+                    return down.forward_prequant(
+                        d_int8, d_sc, d_bf16, orig_shape, x.dtype,
+                        residual=x, residual_scale=postgate, residual_inplace=True,
+                    )
+                return x + postgate * down(F.silu(g_out).mul_(u_out))
+
+            _fused_forward._autoround_fused_patched = True
+            return _fused_forward
+
+        block.forward = _make_krea2_fused(block, orig_forward)
+
+
 def patch_fused_blocks(diffusion_model):
-    """Attach fused norm/act+INT8-quant block wrappers for MOSS-Image, Anima, and SeedVR2 DiT."""
+    """Attach fused norm/act+INT8-quant block wrappers for MOSS-Image, Anima, Krea2, and SeedVR2 DiT."""
     if not _AUTOROUND_FUSED_OPS or diffusion_model is None:
         return
     from ..nag.moss import is_moss_model
+    from ..nag.krea2 import is_krea2_model
     from ..spatial_cache.anima import is_anima_model
 
     if is_moss_model(diffusion_model):
         _patch_moss_blocks(diffusion_model)
     elif is_anima_model(diffusion_model):
         _patch_anima_blocks(diffusion_model)
+    elif is_krea2_model(diffusion_model):
+        _patch_krea2_blocks(diffusion_model)
     elif hasattr(diffusion_model, "blocks") and hasattr(diffusion_model, "vid_in") and hasattr(diffusion_model, "vid_out"):
         install_seedvr2_dit_hooks()
 

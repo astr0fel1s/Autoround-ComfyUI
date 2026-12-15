@@ -557,6 +557,53 @@ def _dequant_epilogue_kernel(
     )
 
 
+@triton.jit
+def _w8a8_gemv_kernel(
+    x_ptr, w_ptr, x_sc_ptr, w_sc_ptr, bias_ptr, out_ptr,
+    M, N, K,
+    stride_xm, stride_xk,
+    stride_wn, stride_wk,
+    stride_om, stride_on,
+    HAS_BIAS: tl.constexpr,
+    PER_CHANNEL: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < N
+
+    acc = tl.zeros((BLOCK_N,), dtype=tl.int32)
+    x_row = x_ptr + pid_m * stride_xm
+    for k in range(0, K, BLOCK_K):
+        offs_k = k + tl.arange(0, BLOCK_K)
+        k_mask = offs_k < K
+        x_tile = tl.load(x_row + offs_k * stride_xk, mask=k_mask, other=0).to(tl.int32)
+        w_tile = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+            mask=n_mask[:, None] & k_mask[None, :],
+            other=0,
+        ).to(tl.int32)
+        acc += tl.sum(w_tile * x_tile[None, :], axis=1)
+
+    x_sc = tl.load(x_sc_ptr + pid_m).to(tl.float32)
+    if PER_CHANNEL:
+        w_sc = tl.load(w_sc_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+    else:
+        w_sc = tl.load(w_sc_ptr).to(tl.float32)
+
+    out = acc.to(tl.float32) * (x_sc * w_sc)
+    if HAS_BIAS:
+        out += tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+
+    tl.store(
+        out_ptr + pid_m * stride_om + offs_n * stride_on,
+        out.to(out_ptr.dtype.element_ty),
+        mask=n_mask,
+    )
+
+
 class HipW8A8Linear(torch.nn.Module):
     """Layer W8A8 hardware INT8 WMMA (hipBLASLt _int_mm) con quant/dequant fused in Triton."""
 
@@ -609,6 +656,28 @@ class HipW8A8Linear(torch.nn.Module):
         has_lora = lora_h is not None and lora_up_t is not None
         has_dora = dora_scale is not None
         has_residual = residual is not None and residual_scale is not None
+        if 1 <= M <= 4 and not has_lora and not has_dora and not has_residual:
+            try:
+                out = torch.empty((M, N), device=x_int8.device, dtype=out_dtype)
+                block_n = 16 if N <= 1024 else 32
+                grid_gemv = (triton.cdiv(N, block_n), M)
+                _w8a8_gemv_kernel[grid_gemv](
+                    x_int8, w, x_sc, w_sc,
+                    bias if bias is not None else out,
+                    out,
+                    M, N, K,
+                    x_int8.stride(0), x_int8.stride(1),
+                    w.stride(0), w.stride(1),
+                    out.stride(0), out.stride(1),
+                    HAS_BIAS=(bias is not None),
+                    PER_CHANNEL=(w_sc.numel() > 1),
+                    BLOCK_N=block_n,
+                    BLOCK_K=128,
+                    num_warps=4,
+                )
+                return out
+            except Exception:
+                pass
         if _USE_TRITON_W8A8:
             try:
                 res_info = (

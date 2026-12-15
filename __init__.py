@@ -40,10 +40,20 @@ from .nim_chat import (
     NODE_CLASS_MAPPINGS as NIM_NODES,
     NODE_DISPLAY_NAME_MAPPINGS as NIM_NAMES,
 )
+from .samtok import (
+    NODE_CLASS_MAPPINGS as SAMTOK_NODE_CLASS_MAPPINGS,
+    NODE_DISPLAY_NAME_MAPPINGS as SAMTOK_NODE_DISPLAY_NAME_MAPPINGS,
+)
 
 try:
     from .backends.fused_ops import install_seedvr2_dit_hooks
     install_seedvr2_dit_hooks()
+except Exception:
+    pass
+
+try:
+    from .backends.qwen35_triton import install_qwen35_triton_hooks
+    install_qwen35_triton_hooks()
 except Exception:
     pass
 
@@ -86,6 +96,7 @@ NODE_CLASS_MAPPINGS = {
     **HIGS_NODE_CLASS_MAPPINGS,
     **SAMPLER_NODE_CLASS_MAPPINGS,
     **NIM_NODES,
+    **SAMTOK_NODE_CLASS_MAPPINGS,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -98,6 +109,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     **HIGS_NODE_DISPLAY_NAME_MAPPINGS,
     **SAMPLER_NODE_DISPLAY_NAME_MAPPINGS,
     **NIM_NAMES,
+    **SAMTOK_NODE_DISPLAY_NAME_MAPPINGS,
 }
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

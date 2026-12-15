@@ -3,6 +3,7 @@ from ..block_patch import install_block_patch
 from .common import (
     begin_step_branch,
     new_branch_state,
+    prepare_spatial_priority_mask,
     register_spatial_cache_hooks,
     reset_branch,
     select_active_tokens,
@@ -47,6 +48,8 @@ def apply_anima_spatial_cache(
     final_step_full: bool = True,
     taylor_scale: float = 0.5,
     taylor_decay: float = 0.5,
+    priority_mask=None,
+    anchor_stride: int = 0,
 ) -> bool:
     taylor_scale = float(taylor_scale)
     taylor_decay = float(taylor_decay)
@@ -63,6 +66,7 @@ def apply_anima_spatial_cache(
     state = {
         "branches": {},
         "current_branch": None,
+        "priority_cache": {},
     }
 
     def _apply_model_wrapper(
@@ -106,6 +110,11 @@ def apply_anima_spatial_cache(
 
                 if block_idx == start_block and bstate["select_pending"]:
                     bstate["select_pending"] = False
+                    pm_key = (H, W, x_flat.device)
+                    if pm_key not in state["priority_cache"]:
+                        state["priority_cache"][pm_key] = prepare_spatial_priority_mask(
+                            priority_mask, H, W, x_flat.device
+                        )
                     select_active_tokens(
                         bstate,
                         x_flat,
@@ -118,6 +127,9 @@ def apply_anima_spatial_cache(
                         final_step_full=final_step_full,
                         extra_tokens=0,
                         cur_nag_active=bool((kwargs.get("transformer_options") or {}).get("_autoround_nag_active", False)),
+                        cur_regional_active=bool((kwargs.get("transformer_options") or {}).get("_autoround_regional_active", False)),
+                        priority_mask=state["priority_cache"][pm_key],
+                        anchor_stride=anchor_stride,
                     )
 
                 active_idx = bstate["active_idx"]
@@ -144,11 +156,31 @@ def apply_anima_spatial_cache(
                             B, 1, m_act, 1, -1
                         )
 
-                if x_in_kwargs:
-                    new_kwargs["x_B_T_H_W_D"] = x_act_5d
-                    out_act = orig_fn(*rest_args, **new_kwargs)
-                else:
-                    out_act = orig_fn(x_act_5d, *rest_args, **new_kwargs)
+                to = new_kwargs.get("transformer_options")
+                if not isinstance(to, dict):
+                    to = {}
+                    new_kwargs["transformer_options"] = to
+                had_len = "_autoround_active_img_len" in to
+                orig_len = to.get("_autoround_active_img_len")
+                had_idx = "_autoround_active_img_idx" in to
+                orig_idx = to.get("_autoround_active_img_idx")
+                to["_autoround_active_img_len"] = m_act
+                to["_autoround_active_img_idx"] = active_idx
+                try:
+                    if x_in_kwargs:
+                        new_kwargs["x_B_T_H_W_D"] = x_act_5d
+                        out_act = orig_fn(*rest_args, **new_kwargs)
+                    else:
+                        out_act = orig_fn(x_act_5d, *rest_args, **new_kwargs)
+                finally:
+                    if had_len:
+                        to["_autoround_active_img_len"] = orig_len
+                    else:
+                        to.pop("_autoround_active_img_len", None)
+                    if had_idx:
+                        to["_autoround_active_img_idx"] = orig_idx
+                    else:
+                        to.pop("_autoround_active_img_idx", None)
 
                 delta_act = out_act.reshape(B, m_act, D) - x_act_in
                 updated_delta = update_sparse_step_cache(

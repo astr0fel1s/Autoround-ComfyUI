@@ -20,6 +20,7 @@ def new_branch_state() -> dict:
         "img_len": 0,
         "txt_len": 0,
         "last_nag_active": None,
+        "last_regional_active": None,
     }
 
 
@@ -39,6 +40,7 @@ def reset_branch(bstate: dict):
     bstate["img_len"] = 0
     bstate["txt_len"] = 0
     bstate["last_nag_active"] = None
+    bstate["last_regional_active"] = None
 
 
 def begin_step_branch(state: dict, x_shape: tuple, t, transformer_options: dict | None) -> dict:
@@ -109,6 +111,30 @@ def compute_spatial_velocity_score(vel_norm: torch.Tensor, h_grid: int, w_grid: 
     return vel_score / vel_score.mean().clamp(min=1e-6)
 
 
+def prepare_spatial_priority_mask(
+    mask, h_grid: int, w_grid: int, device: torch.device
+) -> torch.Tensor | None:
+    """Downsample a ComfyUI ``MASK`` (2D/3D/4D) to a ``(h_grid * w_grid,)`` boolean priority mask."""
+    if mask is None or not torch.is_tensor(mask) or mask.numel() == 0:
+        return None
+    m = mask.detach().float()
+    if m.ndim == 2:
+        m = m.unsqueeze(0).unsqueeze(0)
+    elif m.ndim == 3:
+        m = m.unsqueeze(1)
+    elif m.ndim == 4:
+        pass
+    else:
+        return None
+    m = m[:1, :1]
+    if m.shape[-2:] != (h_grid, w_grid):
+        m = F.interpolate(m, size=(h_grid, w_grid), mode="area")
+    flat = (m.reshape(-1) > 0.1).to(device=device)
+    if not bool(flat.any().item()):
+        return None
+    return flat
+
+
 def select_active_tokens(
     bstate: dict,
     x_img: torch.Tensor,
@@ -121,6 +147,9 @@ def select_active_tokens(
     final_step_full: bool,
     extra_tokens: int = 0,
     cur_nag_active: bool = False,
+    cur_regional_active: bool = False,
+    priority_mask: torch.Tensor | None = None,
+    anchor_stride: int = 0,
 ):
     L = h_grid * w_grid
     if (
@@ -135,9 +164,14 @@ def select_active_tokens(
         and bool(cur_nag_active) != bool(bstate["last_nag_active"])
     )
     bstate["last_nag_active"] = bool(cur_nag_active)
+    regional_transition = (
+        bstate.get("last_regional_active") is not None
+        and bool(cur_regional_active) != bool(bstate["last_regional_active"])
+    )
+    bstate["last_regional_active"] = bool(cur_regional_active)
 
     step = bstate["step_idx"]
-    if nag_transition:
+    if nag_transition or regional_transition:
         bstate["delta_cache"].clear()
         bstate["d_delta_cache"].clear()
         bstate["active_idx"] = None
@@ -163,7 +197,21 @@ def select_active_tokens(
             total_aligned = ((raw_m + extra_tokens + 31) // 32) * 32
             return max(32, min(L, total_aligned - extra_tokens))
 
+        forced = None
+        if anchor_stride and anchor_stride > 0:
+            stride = int(anchor_stride)
+            offset = step % stride
+            rows = torch.arange(h_grid, device=x_img.device)
+            cols = torch.arange(w_grid, device=x_img.device)
+            anchor_2d = ((rows[:, None] % stride) == offset) & ((cols[None, :] % stride) == offset)
+            forced = anchor_2d.reshape(L)
+        if priority_mask is not None and priority_mask.numel() == L:
+            pm = priority_mask.to(device=x_img.device, dtype=torch.bool)
+            forced = pm if forced is None else (forced | pm)
+
         min_act = _align_m(int(L * min_ratio))
+        if forced is not None:
+            min_act = max(min_act, _align_m(int(forced.sum().item())))
         max_act = max(min_act, _align_m(int(L * max_ratio)))
         target_act = _align_m(n_hot)
         m_act = max(min_act, min(max_act, target_act))
@@ -172,7 +220,12 @@ def select_active_tokens(
             bstate["active_idx"] = None
             err_acc.zero_()
         else:
-            idx_unsorted = torch.topk(err_acc, m_act, largest=True, sorted=False).indices
+            if forced is not None and bool(forced.any().item()):
+                sel_score = err_acc.clone()
+                sel_score[forced] = float("inf")
+            else:
+                sel_score = err_acc
+            idx_unsorted = torch.topk(sel_score, m_act, largest=True, sorted=False).indices
             active_idx = idx_unsorted.sort().values
             err_acc[active_idx] = 0.0
             bstate["active_idx"] = active_idx

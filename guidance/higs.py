@@ -297,6 +297,48 @@ class AttnSaliencyScope:
         return False
 
 
+def _prepare_semantic_fovea_mask(
+    mask: torch.Tensor | None,
+    expected_spatial: tuple[int, ...],
+    device: torch.device,
+    blur_passes: int = 2,
+) -> torch.Tensor | None:
+    """Resize and smooth a ComfyUI MASK into ``expected_spatial`` ``(B, 1, [T,] H, W)`` in ``[0, 1]``."""
+    if not isinstance(mask, torch.Tensor):
+        return None
+    m = mask.to(device=device, dtype=torch.float32)
+    if m.ndim == 2:
+        m = m.unsqueeze(0).unsqueeze(0)
+    elif m.ndim == 3:
+        m = m.unsqueeze(1)
+    elif m.ndim == 4:
+        m = m[:, :1]
+    elif m.ndim == 5:
+        m = m[:, :1].mean(dim=2)
+    else:
+        return None
+
+    h_lat, w_lat = expected_spatial[-2], expected_spatial[-1]
+    if m.shape[-2] != h_lat or m.shape[-1] != w_lat:
+        m = F.interpolate(m, size=(h_lat, w_lat), mode="bilinear", align_corners=False)
+    m = m.clamp(0.0, 1.0)
+    for _ in range(max(0, int(blur_passes))):
+        m = _gaussian_blur_2d(m)
+    m = m.clamp(0.0, 1.0)
+
+    if len(expected_spatial) == 5:
+        m = m.unsqueeze(2).expand(-1, 1, expected_spatial[2], -1, -1)
+    b_exp = expected_spatial[0]
+    if m.shape[0] != b_exp:
+        if m.shape[0] == 1:
+            m = m.expand(b_exp, *([-1] * (m.ndim - 1)))
+        elif b_exp % m.shape[0] == 0:
+            m = m.repeat(b_exp // m.shape[0], *([1] * (m.ndim - 1)))
+        else:
+            m = m[:1].expand(b_exp, *([-1] * (m.ndim - 1)))
+    return m
+
+
 def compute_fovea_mask(
     denoised: torch.Tensor,
     prev_denoised: torch.Tensor | None = None,
@@ -304,11 +346,14 @@ def compute_fovea_mask(
     spatial_weight: float = 0.25,
     attn_saliency: torch.Tensor | None = None,
     attn_weight: float = 0.0,
+    semantic_mask: torch.Tensor | None = None,
+    semantic_weight: float = 0.0,
 ) -> torch.Tensor:
     """Build smooth hybrid spatial focus mask M in [0, 1] from raw denoised latents (4D/5D)."""
     d_f32 = denoised.float()
     sw = max(0.0, min(1.0, float(spatial_weight)))
     aw = max(0.0, min(1.0, float(attn_weight)))
+    sem_w = max(0.0, min(1.0, float(semantic_weight)))
 
     m_spatial = None
     if sw > 0.0:
@@ -325,24 +370,38 @@ def compute_fovea_mask(
     else:
         aw = 0.0
 
+    m_sem = (
+        _prepare_semantic_fovea_mask(semantic_mask, expected_spatial, d_f32.device, blur_passes=blur_passes)
+        if sem_w > 0.0
+        else None
+    )
+    if m_sem is None:
+        sem_w = 0.0
+
     if prev_denoised is None:
         w_aux = (sw if m_spatial is not None else 0.0) + (aw if m_attn is not None else 0.0)
         if w_aux <= 0.0:
-            return torch.zeros(expected_spatial, device=d_f32.device, dtype=torch.float32)
-        aux = 0.0
-        if m_spatial is not None:
-            aux = aux + sw * m_spatial
-        if m_attn is not None:
-            aux = aux + aw * m_attn
-        # Damp step-0 spatial/attn mask so noisy initial latents are never over-boosted
-        m = min(w_aux, 0.35) * (aux / w_aux)
+            m_dyn = torch.zeros(expected_spatial, device=d_f32.device, dtype=torch.float32)
+        else:
+            aux = 0.0
+            if m_spatial is not None:
+                aux = aux + sw * m_spatial
+            if m_attn is not None:
+                aux = aux + aw * m_attn
+            # Damp step-0 spatial/attn mask so noisy initial latents are never over-boosted
+            m_dyn = min(w_aux, 0.35) * (aux / w_aux)
+        if sem_w <= 0.0:
+            if w_aux <= 0.0:
+                return m_dyn
+            return m_dyn * m_dyn * (3.0 - 2.0 * m_dyn)
+        m = (1.0 - sem_w) * m_dyn + sem_w * m_sem
         return m * m * (3.0 - 2.0 * m)
 
     vel = (d_f32 - prev_denoised.float()).pow(2).mean(dim=1, keepdim=True).sqrt()
     m_vel = _normalize_spatial_energy(vel, blur_passes=blur_passes)
     w_aux = (sw if m_spatial is not None else 0.0) + (aw if m_attn is not None else 0.0)
     if w_aux <= 0.0:
-        m = m_vel
+        m_dyn = m_vel
     else:
         aux = 0.0
         if m_spatial is not None:
@@ -350,9 +409,10 @@ def compute_fovea_mask(
         if m_attn is not None:
             aux = aux + aw * m_attn
         if w_aux <= 1.0:
-            m = (1.0 - w_aux) * m_vel + aux
+            m_dyn = (1.0 - w_aux) * m_vel + aux
         else:
-            m = aux / w_aux
+            m_dyn = aux / w_aux
+    m = m_dyn if sem_w <= 0.0 else ((1.0 - sem_w) * m_dyn + sem_w * m_sem)
     return m * m * (3.0 - 2.0 * m)
 
 
@@ -370,6 +430,8 @@ def apply_higs(
     fovea_spatial_weight: float = 0.25,
     fovea_blur_passes: int = 2,
     fovea_attn_weight: float = 0.0,
+    fovea_mask: torch.Tensor | None = None,
+    fovea_mask_weight: float = 0.50,
 ) -> None:
     ms = model_patcher.get_model_object("model_sampling")
     sigma_max = max(float(ms.sigma_max), 1e-6)
@@ -451,6 +513,8 @@ def apply_higs(
                     spatial_weight=fovea_spatial_weight,
                     attn_saliency=attn_sal,
                     attn_weight=fovea_attn_weight,
+                    semantic_mask=fovea_mask,
+                    semantic_weight=fovea_mask_weight,
                 )
                 if fovea_strength > 0.0
                 else None
@@ -469,6 +533,8 @@ def apply_higs(
                 spatial_weight=fovea_spatial_weight,
                 attn_saliency=attn_sal,
                 attn_weight=fovea_attn_weight,
+                semantic_mask=fovea_mask,
+                semantic_weight=fovea_mask_weight,
             )
             state["fovea_ema"] = m_cur if state["fovea_ema"] is None else (0.65 * m_cur + 0.35 * state["fovea_ema"])
 
@@ -645,6 +711,22 @@ class AutoRoundHiGS:
                         "tooltip": "Optional 0-NFE mid-block attention-saliency blend for Anima/MOSS/Krea2 (0.0 = off; try 0.20-0.30 with fovea_strength > 0).",
                     },
                 ),
+                "fovea_mask": (
+                    "MASK",
+                    {
+                        "tooltip": "Optional semantic focus mask (e.g. from AutoRound SAMTok-v2 Regions) blended into the Foveated HiGS mask.",
+                    },
+                ),
+                "fovea_mask_weight": (
+                    "FLOAT",
+                    {
+                        "default": 0.50,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Blend weight of semantic fovea_mask vs dynamic fovea mask (0.0 = ignore mask, 1.0 = pure mask).",
+                    },
+                ),
             },
         }
 
@@ -665,6 +747,8 @@ class AutoRoundHiGS:
         fovea_strength=0.0,
         fovea_spatial_weight=0.25,
         fovea_attn_weight=0.0,
+        fovea_mask=None,
+        fovea_mask_weight=0.50,
     ):
         if w_higs == 0.0 or start_percent >= end_percent or (w_low_mult == 0.0 and w_high_mult == 0.0):
             return (model,)
@@ -682,6 +766,8 @@ class AutoRoundHiGS:
             fovea_strength=fovea_strength,
             fovea_spatial_weight=fovea_spatial_weight,
             fovea_attn_weight=fovea_attn_weight,
+            fovea_mask=fovea_mask,
+            fovea_mask_weight=fovea_mask_weight,
         )
         return (m,)
 

@@ -2,6 +2,7 @@ import torch
 from ..block_patch import install_block_patch
 from .common import (
     begin_step_branch,
+    prepare_spatial_priority_mask,
     register_spatial_cache_hooks,
     select_active_tokens,
     update_full_step_cache,
@@ -35,6 +36,8 @@ def apply_moss_spatial_cache(
     final_step_full: bool = True,
     taylor_scale: float = 0.5,
     taylor_decay: float = 0.5,
+    priority_mask=None,
+    anchor_stride: int = 0,
 ) -> bool:
     taylor_scale = float(taylor_scale)
     taylor_decay = float(taylor_decay)
@@ -52,6 +55,7 @@ def apply_moss_spatial_cache(
     state = {
         "branches": {},
         "current_branch": None,
+        "priority_cache": {},
     }
 
     def _apply_model_wrapper(
@@ -100,6 +104,11 @@ def apply_moss_spatial_cache(
 
                 if block_idx == start_block and bstate["select_pending"]:
                     bstate["select_pending"] = False
+                    pm_key = (h_grid, w_grid, x.device)
+                    if pm_key not in state["priority_cache"]:
+                        state["priority_cache"][pm_key] = prepare_spatial_priority_mask(
+                            priority_mask, h_grid, w_grid, x.device
+                        )
                     select_active_tokens(
                         bstate,
                         x[:, :img_len],
@@ -112,6 +121,9 @@ def apply_moss_spatial_cache(
                         final_step_full=final_step_full,
                         extra_tokens=tail_len + ref_kv_len,
                         cur_nag_active=bool((transformer_options or {}).get("_autoround_nag_active", False)),
+                        cur_regional_active=bool((transformer_options or {}).get("_autoround_regional_active", False)),
+                        priority_mask=state["priority_cache"][pm_key],
+                        anchor_stride=anchor_stride,
                     )
 
                 active_idx = bstate["active_idx"]

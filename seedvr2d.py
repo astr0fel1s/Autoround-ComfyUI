@@ -298,7 +298,10 @@ def _patch_seedvr2_vae_module(fsm) -> int:
 
 
 class SeedVR2DVAE:
-    DESCRIPTION = "Patches SeedVR2 3D layers to Conv2d and applies fused Triton Norm+SiLU across SeedVR2, Wan/Qwen2D, and SD/Flux VAEs without mutating sibling branches."
+    DESCRIPTION = (
+        "Applies fused Triton Norm+SiLU across SeedVR2, Wan/Qwen2D (Anima), and SD/Flux VAEs, "
+        "plus 3D->Conv2d fast-path patching for SeedVR2 VideoAutoencoderKLWrapper without mutating sibling branches."
+    )
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -340,7 +343,7 @@ class SeedVR2DVAE:
             norm_count = patch_vae_fused_norms(fsm, enabled_attr="_seedvr2d_enabled")
             if count or norm_count:
                 print(
-                    f"[SeedVR2DVAE] Hooked {count} 3D layers -> Conv2d fast path, "
+                    f"[AutoRoundFusedVAE] Hooked {count} 3D layers -> Conv2d fast path, "
                     f"{norm_count} fused Norm+SiLU blocks"
                 )
             attr_name = "_seedvr2d_enabled"
@@ -351,9 +354,9 @@ class SeedVR2DVAE:
             norm_count = patch_vae_fused_norms(fsm, enabled_attr=attr_name)
             if norm_count > 0:
                 fsm._autoround_vae_norm_hooked = True
-                print(f"[SeedVR2DVAE] Hooked {norm_count} fused Norm+SiLU layers on {type(fsm).__name__}")
+                print(f"[AutoRoundFusedVAE] Hooked {norm_count} fused Norm+SiLU layers on {type(fsm).__name__}")
             elif not getattr(fsm, "_autoround_vae_norm_hooked", False):
-                print(f"[SeedVR2DVAE] No supported VAE norm blocks found ({type(fsm).__name__}); bypassing.")
+                print(f"[AutoRoundFusedVAE] No supported VAE norm blocks found ({type(fsm).__name__}); bypassing.")
                 return (vae,)
 
         if hasattr(vae, "clone"):
@@ -384,5 +387,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "SeedVR2DVAE": "SeedVR2D VAE (2D Still-Image & Video Fast Path)",
+    "SeedVR2DVAE": "AutoRound Fused VAE (Fast Path)",
 }

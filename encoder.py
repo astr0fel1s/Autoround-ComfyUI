@@ -5,6 +5,7 @@ import torch
 import folder_paths
 import comfy.model_management
 from .backends import TritonW4A16Linear
+from .backends.w8a8_hip import HipW8A8Linear
 
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 KREA2_TEMPLATE = (
@@ -18,11 +19,55 @@ MOSS_TEMPLATE = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\
 _MODEL_CACHE = {}
 
 
+def _try_patch_w8a8_module(model, name: str, mod) -> bool:
+    if isinstance(mod, HipW8A8Linear):
+        return False
+    w = getattr(mod, "weight", None)
+    sc = getattr(mod, "weight_scale", None)
+    if not isinstance(w, torch.Tensor) or not isinstance(sc, torch.Tensor):
+        return False
+    if w.dtype != torch.int8 or w.ndim != 2:
+        return False
+    zp = getattr(mod, "weight_zero_point", None)
+    if isinstance(zp, torch.Tensor) and zp.numel() > 0 and bool(torch.any(zp != 0)):
+        return False
+
+    out_features, in_features = int(w.shape[0]), int(w.shape[1])
+    sc_1d = sc.detach()
+    if sc_1d.ndim == 2 and sc_1d.shape[1] == 1:
+        sc_1d = sc_1d.squeeze(1)
+    elif sc_1d.ndim != 1 or sc_1d.shape[0] not in (1, out_features):
+        return False
+
+    mod_bias = getattr(mod, "bias", None)
+    qlinear = HipW8A8Linear(
+        in_features=in_features,
+        out_features=out_features,
+        bias=(mod_bias is not None),
+        empty_init=True,
+    )
+    qlinear._layer_name = name
+    qlinear.register_buffer("weight", w.detach())
+    qlinear.register_buffer("weight_scale", sc_1d.to(torch.float32).contiguous())
+    if mod_bias is not None:
+        qlinear.register_buffer(
+            "bias",
+            (mod_bias if mod_bias.dtype == torch.bfloat16 else mod_bias.to(torch.bfloat16)).detach(),
+        )
+    parent_name, attr = name.rsplit(".", 1) if "." in name else ("", name)
+    parent = model.get_submodule(parent_name) if parent_name else model
+    setattr(parent, attr, qlinear)
+    return True
+
+
 def _patch_autoround_clip_linears(model) -> int:
     swapped = 0
     verified = False
 
     for name, mod in list(model.named_modules()):
+        if _try_patch_w8a8_module(model, name, mod):
+            swapped += 1
+            continue
         if getattr(mod, "bits", None) != 4:
             continue
         if not (hasattr(mod, "qweight") and hasattr(mod, "qzeros") and hasattr(mod, "scales")):
@@ -156,13 +201,165 @@ def _find_krea2_prompt_start(id_list: list[int], im_start_id: int, user_header: 
     return 0
 
 
+def is_w8a8_compressed_tensors_folder(folder_path: str) -> bool:
+    """Return True if ``folder_path/config.json`` describes an INT8 ``compressed-tensors`` checkpoint."""
+    cfg_path = os.path.join(folder_path, "config.json")
+    if not os.path.isfile(cfg_path):
+        return False
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return False
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "compressed-tensors":
+        return False
+    groups = qcfg.get("config_groups")
+    if not isinstance(groups, dict):
+        return False
+    for g in groups.values():
+        if not isinstance(g, dict):
+            continue
+        w_cfg = g.get("weights")
+        if isinstance(w_cfg, dict) and w_cfg.get("num_bits") == 8 and w_cfg.get("type") == "int":
+            return True
+    return False
+
+
+def _iter_safetensor_files(folder_path: str) -> list[str]:
+    index_path = os.path.join(folder_path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map = json.load(f).get("weight_map", {})
+        seen: list[str] = []
+        seen_set: set[str] = set()
+        for rel in sorted(set(weight_map.values())):
+            full = os.path.join(folder_path, rel)
+            if full not in seen_set:
+                seen.append(full)
+                seen_set.add(full)
+        if seen:
+            return seen
+    single = os.path.join(folder_path, "model.safetensors")
+    if os.path.isfile(single):
+        return [single]
+    raise FileNotFoundError(f"No model.safetensors or model.safetensors.index.json found in {folder_path}")
+
+
+def load_w8a8_hf_model(folder_path: str, load_cls, exec_device, trust_remote_code: bool = False):
+    """Load an AutoRound ``llm_compressor`` INT8 (W8A8) HF checkpoint into ``HipW8A8Linear`` without ``compressed-tensors``."""
+    from accelerate import init_empty_weights
+    from safetensors import safe_open
+    from transformers import AutoConfig, GenerationConfig
+
+    cfg = AutoConfig.from_pretrained(folder_path, trust_remote_code=trust_remote_code)
+    if hasattr(cfg, "quantization_config"):
+        delattr(cfg, "quantization_config")
+    if hasattr(cfg, "to_dict") and isinstance(getattr(cfg, "quantization_config", None), dict):
+        cfg.quantization_config = None
+
+    shard_files = _iter_safetensor_files(folder_path)
+    scale_prefixes: set[str] = set()
+    int8_weight_prefixes: set[str] = set()
+    for sf in shard_files:
+        with safe_open(sf, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".weight_scale"):
+                    scale_prefixes.add(k[: -len(".weight_scale")])
+                elif k.endswith(".weight") and f.get_slice(k).get_dtype() == "I8":
+                    int8_weight_prefixes.add(k[: -len(".weight")])
+    quant_prefixes = scale_prefixes & int8_weight_prefixes
+
+    with init_empty_weights(include_buffers=False):
+        try:
+            model = load_cls.from_config(cfg, dtype=torch.bfloat16, trust_remote_code=trust_remote_code)
+        except TypeError:
+            model = load_cls.from_config(cfg, trust_remote_code=trust_remote_code)
+
+    swapped = 0
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, torch.nn.Linear) and name in quant_prefixes:
+            qlinear = HipW8A8Linear(
+                in_features=mod.in_features,
+                out_features=mod.out_features,
+                bias=(mod.bias is not None),
+                empty_init=True,
+            )
+            qlinear._layer_name = name
+            parent_name, attr = name.rsplit(".", 1) if "." in name else ("", name)
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, attr, qlinear)
+            swapped += 1
+
+    for sf in shard_files:
+        shard_sd: dict[str, torch.Tensor] = {}
+        with safe_open(sf, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".weight_zero_point"):
+                    prefix = k[: -len(".weight_zero_point")]
+                    if prefix in quant_prefixes:
+                        zp = f.get_tensor(k)
+                        if zp.numel() > 0 and bool(torch.any(zp != 0)):
+                            raise ValueError(
+                                f"{folder_path}: asymmetric non-zero weight_zero_point on {prefix!r} is not supported by HipW8A8Linear"
+                            )
+                        continue
+                t = f.get_tensor(k)
+                if k.endswith(".weight_scale"):
+                    prefix = k[: -len(".weight_scale")]
+                    if prefix in quant_prefixes:
+                        if t.ndim == 2 and t.shape[1] == 1:
+                            t = t.squeeze(1)
+                        shard_sd[k] = t.to(device=exec_device, dtype=torch.float32).contiguous()
+                        continue
+                if k.endswith(".weight") and k[: -len(".weight")] in quant_prefixes:
+                    shard_sd[k] = t.to(device=exec_device, dtype=torch.int8).contiguous()
+                    continue
+                if t.is_floating_point():
+                    t = t.to(dtype=torch.bfloat16)
+                shard_sd[k] = t.to(device=exec_device)
+        model.load_state_dict(shard_sd, strict=False, assign=True)
+        del shard_sd
+
+    # Move any non-persistent CPU buffers (e.g. RoPE inv_freq) to exec_device
+    for mod in model.modules():
+        for buf_name, buf in list(mod._buffers.items()):
+            if buf is not None and buf.device != exec_device and buf.device.type != "meta":
+                mod._buffers[buf_name] = buf.to(device=exec_device)
+
+    if getattr(cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+        model.tie_weights()
+
+    meta_params = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+    if meta_params:
+        raise RuntimeError(
+            f"{folder_path}: W8A8 loader left parameters on meta device: {meta_params[:8]}"
+        )
+
+    gen_cfg_path = os.path.join(folder_path, "generation_config.json")
+    if os.path.isfile(gen_cfg_path):
+        try:
+            model.generation_config = GenerationConfig.from_pretrained(folder_path)
+        except Exception:
+            pass
+
+    model.eval()
+    print(f"[AutoRoundW8A8] Loaded {swapped} HipW8A8Linear layers from {os.path.basename(folder_path)}")
+    return model
+
+
 def _get_or_load(folder_path):
+    try:
+        from .backends.qwen35_triton import install_qwen35_triton_hooks
+        install_qwen35_triton_hooks()
+    except Exception:
+        pass
+
     if folder_path in _MODEL_CACHE:
         return _MODEL_CACHE[folder_path]
 
     _offload_other_cached_encoders(folder_path)
 
-    import auto_round  # noqa: F401 - registers AutoRound quantization config
     from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
     with open(os.path.join(folder_path, "config.json"), "r", encoding="utf-8") as f:
@@ -178,21 +375,26 @@ def _get_or_load(folder_path):
         load_cls = AutoModelForCausalLM
     else:
         load_cls = AutoModel
-    model = load_cls.from_pretrained(
-        folder_path,
-        device_map={"": exec_device},
-        dtype=torch.bfloat16,
-    )
+
+    if is_w8a8_compressed_tensors_folder(folder_path):
+        model = load_w8a8_hf_model(folder_path, load_cls, exec_device)
+    else:
+        import auto_round  # noqa: F401 - registers AutoRound quantization config
+
+        model = load_cls.from_pretrained(
+            folder_path,
+            device_map={"": exec_device},
+            dtype=torch.bfloat16,
+        )
+        model.eval()
+        swapped = _patch_autoround_clip_linears(model)
+        if swapped:
+            print(f"[AutoRoundCLIP] Swapped {swapped} quantized layers")
 
     try:
         processor = AutoProcessor.from_pretrained(folder_path)
     except Exception:
         processor = None
-
-    model.eval()
-    swapped = _patch_autoround_clip_linears(model)
-    if swapped:
-        print(f"[AutoRoundCLIP] Swapped {swapped} W4A16 layers to TritonW4A16Linear")
 
     _MODEL_CACHE[folder_path] = (model, tokenizer, processor)
     return model, tokenizer, processor

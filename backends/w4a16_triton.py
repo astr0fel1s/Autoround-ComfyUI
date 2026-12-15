@@ -485,6 +485,49 @@ def _w4a8_gemm_kernel(
 
 
 @triton.jit
+def _w4a16_gemv_direct_kernel(
+    a_ptr, qw_ptr, qz_ptr, scales_ptr, bias_ptr, out_ptr,
+    N, K,
+    stride_ak, stride_qwk, stride_qwn,
+    stride_qzg, stride_qzn, stride_sg, stride_sn,
+    GROUP_SIZE: tl.constexpr, SYM_ZP: tl.constexpr, HAS_BIAS: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_k8 = tl.arange(0, BLOCK_K // 8)
+    shifts = (tl.arange(0, 8) * 4)[None, :, None]
+    n_mask = offs_n < N
+
+    num_groups = tl.cdiv(K, GROUP_SIZE)
+    acc_vec = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for group_idx in range(0, num_groups):
+        scale = tl.load(scales_ptr + group_idx * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0).to(tl.float32)
+        if not SYM_ZP:
+            qz = tl.load(qz_ptr + group_idx * stride_qzg + (offs_n // 8) * stride_qzn, mask=n_mask, other=0)
+            zp = (((qz >> ((offs_n % 8) * 4)) & 0xF) + 1) & 0xF
+
+        for sub in tl.static_range(GROUP_SIZE // BLOCK_K):
+            k_start = group_idx * GROUP_SIZE + sub * BLOCK_K
+            cur_k = k_start + offs_k
+            p_idx = (k_start // 8) + offs_k8
+            a_k = tl.load(a_ptr + cur_k * stride_ak).to(tl.float32)
+            qw = tl.load(qw_ptr + p_idx[:, None] * stride_qwk + offs_n[None, :] * stride_qwn, mask=n_mask[None, :], other=0)
+            w_int = ((qw[:, None, :] >> shifts) & 0xF).reshape(BLOCK_K, BLOCK_N)
+            if SYM_ZP:
+                w_f = (w_int - 8).to(tl.float32) * scale[None, :]
+            else:
+                w_f = (w_int - zp[None, :]).to(tl.float32) * scale[None, :]
+            acc_vec += tl.sum(a_k[:, None] * w_f, axis=0)
+
+    if HAS_BIAS:
+        acc_vec += tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offs_n, acc_vec.to(out_ptr.dtype.element_ty), mask=n_mask)
+
+
+@triton.jit
 def _w4a16_splitk_kernel(
     a_ptr, qw_ptr, qz_ptr, scales_ptr, partial_ptr,
     N, K,
@@ -1054,6 +1097,26 @@ class TritonW4A16Linear(torch.nn.Module):
         split_k = min(num_groups, max(1, (48 + num_n - 1) // num_n), 8)
         if split_k < 2 and num_groups >= 4 and num_n < 48:
             split_k = min(4, num_groups)
+
+        if split_k == 1:
+            out = torch.empty((1, N), device=dev, dtype=out_dtype)
+            _w4a16_gemv_direct_kernel[(num_n,)](
+                x_2d, qw, qz, sc,
+                bias if bias is not None else x_2d,
+                out,
+                N, K,
+                x_2d.stride(1),
+                qw.stride(0), qw.stride(1),
+                qz.stride(0), qz.stride(1),
+                sc.stride(0), sc.stride(1),
+                GROUP_SIZE=self.group_size,
+                SYM_ZP=self._is_sym_zp(qz),
+                HAS_BIAS=bias is not None,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                num_warps=4,
+            )
+            return out.reshape(*orig_shape[:-1], N)
 
         partial = torch.empty((split_k, N), device=dev, dtype=torch.float32)
         _w4a16_splitk_kernel[(num_n, split_k)](

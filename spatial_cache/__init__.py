@@ -102,6 +102,22 @@ class AutoRoundSpatialCache:
                         "tooltip": "Per-step velocity damping for tokens that remain cold across consecutive steps (keeps extrapolation bounded). Sweet spot: 0.4-0.6.",
                     },
                 ),
+                "priority_mask": (
+                    "MASK",
+                    {
+                        "tooltip": "Optional semantic focus mask (e.g. from AutoRound SAMTok-v2 Regions): tokens inside this mask are never skipped on cached steps.",
+                    },
+                ),
+                "anchor_stride": (
+                    "INT",
+                    {
+                        "default": 4,
+                        "min": 0,
+                        "max": 16,
+                        "step": 1,
+                        "tooltip": "Rotating 2D anchor grid stride (0 = off; 4 = force 1/16th rotating background anchors every step to preserve global lighting coherence).",
+                    },
+                ),
             },
         }
 
@@ -121,6 +137,8 @@ class AutoRoundSpatialCache:
         final_step_full,
         taylor_scale=0.5,
         taylor_decay=0.5,
+        priority_mask=None,
+        anchor_stride=4,
     ):
         m = model.clone()
         for backend_fn in _CACHE_BACKENDS:
@@ -135,6 +153,8 @@ class AutoRoundSpatialCache:
                 final_step_full=final_step_full,
                 taylor_scale=taylor_scale,
                 taylor_decay=taylor_decay,
+                priority_mask=priority_mask,
+                anchor_stride=anchor_stride,
             ):
                 return (m,)
         dm_name = type(m.model.diffusion_model).__name__

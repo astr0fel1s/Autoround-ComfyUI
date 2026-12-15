@@ -1561,6 +1561,83 @@ class TestFusedOps(unittest.TestCase):
                 v_ar.qlinear.force_w4a16 = True
                 self.assertIsNone(fused_ops._fused_qkv_3way_prequant(owner, q_ar, k_ar, v_ar, x_i8, x_sc, None, torch.bfloat16))
 
+    def test_krea2_fused_blocks_and_pair_act_quant(self):
+        import comfy.ldm.krea2.model as krea2_m
+
+        torch.manual_seed(23)
+        dev = torch.device("cuda")
+        B, L, D, H = 1, 512, 256, 4
+        head_dim = D // H
+
+        # 1. sigmoid_mul_quant_int8 & swiglu_quant_int8 parity
+        a = torch.randn((B, L, D), device=dev, dtype=torch.bfloat16) * 0.5
+        b = torch.randn((B, L, D), device=dev, dtype=torch.bfloat16) * 0.5
+        s_i8, s_sc, _ = fused_ops.sigmoid_mul_quant_int8(a, b)
+        s_deq = s_i8.to(torch.float32) * s_sc.view(-1, 1)
+        s_ref = (a.float() * torch.sigmoid(b.float())).reshape(-1, D)
+        self.assertGreater(F.cosine_similarity(s_ref.flatten(), s_deq.flatten(), dim=0).item(), 0.999)
+
+        g_i8, g_sc, _ = fused_ops.swiglu_quant_int8(a, b)
+        g_deq = g_i8.to(torch.float32) * g_sc.view(-1, 1)
+        g_ref = (F.silu(a.float()) * b.float()).reshape(-1, D)
+        self.assertGreater(F.cosine_similarity(g_ref.flatten(), g_deq.flatten(), dim=0).item(), 0.999)
+
+        # 2. Full _patch_krea2_blocks parity vs reference SingleStreamBlock
+        def _make_w8(in_f, out_f):
+            ql = w8_mod.HipW8A8Linear(in_f, out_f, bias=False).to(dev)
+            ql.weight.random_(-127, 127)
+            ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.015 + 0.001)
+            return patcher_mod.AutoRoundLinear(ql).to(dev)
+
+        class _DummyKrea2RMS(nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.eps = 1e-5
+                self.scale = nn.Parameter(torch.randn(dim, device=dev, dtype=torch.bfloat16) * 0.05)
+
+            def forward(self, x):
+                w = self.scale.float() + 1.0
+                return F.rms_norm(x.float(), (x.shape[-1],), weight=w, eps=self.eps).to(x.dtype)
+
+        class _DummyKrea2DM(nn.Module):
+            def __init__(self):
+                import comfy.ops
+                super().__init__()
+                blk = krea2_m.SingleStreamBlock(
+                    D, H, 2, bias=False, device="cpu", dtype=torch.bfloat16, operations=comfy.ops.disable_weight_init
+                )
+                blk.prenorm = _DummyKrea2RMS(D)
+                blk.postnorm = _DummyKrea2RMS(D)
+                blk.mod.lin = nn.Parameter(torch.randn(6 * D, device=dev, dtype=torch.bfloat16) * 0.02)
+                blk.attn.wq = _make_w8(D, D)
+                blk.attn.wk = _make_w8(D, D)
+                blk.attn.wv = _make_w8(D, D)
+                blk.attn.gate = _make_w8(D, D)
+                blk.attn.wo = _make_w8(D, D)
+                blk.attn.qknorm = krea2_m.QKNorm(
+                    head_dim, device=dev, dtype=torch.bfloat16, operations=comfy.ops.disable_weight_init
+                )
+                for p in blk.attn.qknorm.parameters():
+                    nn.init.normal_(p, std=0.05)
+                mlpdim = blk.mlp.gate.out_features
+                blk.mlp.gate = _make_w8(D, mlpdim)
+                blk.mlp.up = _make_w8(D, mlpdim)
+                blk.mlp.down = _make_w8(mlpdim, D)
+                self.blocks = nn.ModuleList([blk])
+                self.txtfusion = True
+                self.txtmlp = True
+                self._unpack_context = True
+                self.pe_embedder = True
+
+        dm = _DummyKrea2DM()
+        x = torch.randn((B, L, D), device=dev, dtype=torch.bfloat16) * 0.3
+        vec = torch.randn((B, 1, 6 * D), device=dev, dtype=torch.bfloat16) * 0.05
+        with torch.no_grad():
+            ref = dm.blocks[0](x.clone(), vec, freqs=None, mask=None)
+            fused_ops.patch_fused_blocks(dm)
+            got = dm.blocks[0](x.clone(), vec, freqs=None, mask=None)
+        self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.998)
+
 
 if __name__ == "__main__":
     unittest.main()

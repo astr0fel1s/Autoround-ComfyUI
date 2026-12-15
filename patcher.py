@@ -265,7 +265,7 @@ class AutoRoundLinear(torch.nn.Module):
     def _lora_down(self, x_int8, x_sc, x_bf, down_t):
         if x_int8 is not None and x_sc is not None and x_int8.is_cuda:
             M, R = x_sc.shape[0], down_t.shape[1]
-            if (x_bf is None and _w8_hip._INT8_LORA_DOWN) or (can_use_int8_lora_down(M, R) and M >= 2048 and R <= 32):
+            if (x_bf is None and _w8_hip._INT8_LORA_DOWN) or (can_use_int8_lora_down(M, R) and M >= 2048 and R <= 64):
                 return int8_lora_down(x_int8, x_sc, down_t)
         if x_bf is None:
             if x_int8 is None or x_sc is None:

@@ -254,6 +254,7 @@ def apply_moss_nag(
                         q, k, v = blk.proj["q"](y), blk.proj["k"](y), blk.proj["v"](y)
                     del y
 
+                regional_fn = transformer_options.get("_autoround_moss_regional")
                 use_bhsd = (
                     ref_kv is None
                     and x.is_cuda
@@ -263,16 +264,32 @@ def apply_moss_nag(
                 if use_bhsd:
                     q_pos, k_pos_bhsd, v_pos_bhsd = _moss_qk_rope_bhsd(blk, q, k, v, pe, B, x.shape[1], heads)
                     del q, k, v
-                    z_pos = optimized_attention(
-                        AttentionTensorContainer(q_pos),
-                        AttentionTensorContainer(k_pos_bhsd),
-                        AttentionTensorContainer(v_pos_bhsd),
-                        heads,
-                        mask=mask,
-                        skip_reshape=True,
-                        transformer_options=transformer_options,
-                        preferred_attention=blk.comfy_attention,
-                    )
+                    if regional_fn is not None:
+                        z_pos = regional_fn(
+                            blk,
+                            is_last_layer,
+                            x.shape[1],
+                            img_len,
+                            active_img_idx,
+                            mod,
+                            q_pos,
+                            k_pos_bhsd,
+                            v_pos_bhsd,
+                            mask,
+                            True,
+                            transformer_options,
+                        )
+                    else:
+                        z_pos = optimized_attention(
+                            AttentionTensorContainer(q_pos),
+                            AttentionTensorContainer(k_pos_bhsd),
+                            AttentionTensorContainer(v_pos_bhsd),
+                            heads,
+                            mask=mask,
+                            skip_reshape=True,
+                            transformer_options=transformer_options,
+                            preferred_attention=blk.comfy_attention,
+                        )
                 else:
                     q_v = q.view(B, x.shape[1], heads, -1)
                     k_v = k.view(B, x.shape[1], heads, -1)
@@ -286,15 +303,31 @@ def apply_moss_nag(
                     else:
                         k_pos, v_pos = k_roped, v
 
-                    z_pos = optimized_attention(
-                        AttentionTensorContainer(q_roped),
-                        AttentionTensorContainer(k_pos),
-                        AttentionTensorContainer(v_pos),
-                        heads,
-                        mask=mask,
-                        transformer_options=transformer_options,
-                        preferred_attention=blk.comfy_attention,
-                    )
+                    if regional_fn is not None:
+                        z_pos = regional_fn(
+                            blk,
+                            is_last_layer,
+                            x.shape[1],
+                            img_len,
+                            active_img_idx,
+                            mod,
+                            q_roped,
+                            k_pos,
+                            v_pos,
+                            mask,
+                            False,
+                            transformer_options,
+                        )
+                    else:
+                        z_pos = optimized_attention(
+                            AttentionTensorContainer(q_roped),
+                            AttentionTensorContainer(k_pos),
+                            AttentionTensorContainer(v_pos),
+                            heads,
+                            mask=mask,
+                            transformer_options=transformer_options,
+                            preferred_attention=blk.comfy_attention,
+                        )
                     del k_pos, v_pos
 
                 has_inline_ref = x.shape[1] > (img_len + pos_txt_len)

@@ -53,8 +53,14 @@ loader_mod = importlib.import_module(f"{_PKG_NAME}.loader")
 quirks_mod = importlib.import_module(f"{_PKG_NAME}.quirks")
 encoder_mod = importlib.import_module(f"{_PKG_NAME}.encoder")
 nag_common = importlib.import_module(f"{_PKG_NAME}.nag.common")
+nag_anima = importlib.import_module(f"{_PKG_NAME}.nag.anima")
 nag_krea2 = importlib.import_module(f"{_PKG_NAME}.nag.krea2")
 nag_moss = importlib.import_module(f"{_PKG_NAME}.nag.moss")
+samtok_init = importlib.import_module(f"{_PKG_NAME}.samtok")
+samtok_codec = importlib.import_module(f"{_PKG_NAME}.samtok.codec")
+samtok_vlm = importlib.import_module(f"{_PKG_NAME}.samtok.vlm")
+samtok_xattn = importlib.import_module(f"{_PKG_NAME}.samtok.regional_xattn")
+q35_triton = importlib.import_module(f"{_PKG_NAME}.backends.qwen35_triton")
 spatial_init = importlib.import_module(f"{_PKG_NAME}.spatial_cache")
 spatial_anima = importlib.import_module(f"{_PKG_NAME}.spatial_cache.anima")
 spatial_common = importlib.import_module(f"{_PKG_NAME}.spatial_cache.common")
@@ -66,6 +72,7 @@ dype_mod = importlib.import_module(f"{_PKG_NAME}.guidance.dype")
 cfg_cache_mod = importlib.import_module(f"{_PKG_NAME}.guidance.cfg_cache")
 seedvr_mod = importlib.import_module(f"{_PKG_NAME}.seedvr2d")
 dmd2_mod = importlib.import_module(f"{_PKG_NAME}.samplers.dmd2")
+foveated_mod = importlib.import_module(f"{_PKG_NAME}.samplers.foveated")
 noise_mod = importlib.import_module(f"{_PKG_NAME}.samplers.noise")
 
 
@@ -2619,6 +2626,1161 @@ class TestNimChat(unittest.TestCase):
                     self.assertEqual(p_g["generationConfig"].get("thinkingConfig"), expected_tcfg)
             finally:
                 os.environ.pop("GEMINI_API_KEY", None)
+
+
+class TestSAMTokAndRegionalXAttn(unittest.TestCase):
+    def test_answer_part_and_text_to_codes(self):
+        raw = "<think>reasoning <|mt_start|><|mt_0001|><|mt_2049|><|mt_end|></think>Here: <|mt_start|><|mt_0010|><|mt_2050|><|mt_end|><|mt_start|><|mt_0005|><|mt_0006|><|mt_end|><|mt_start|><|mt_0100|><|mt_2100|><|mt_end|><|im_end|>"
+        ans = samtok_codec.answer_part(raw)
+        self.assertTrue(ans.startswith("Here:"))
+        codes = samtok_codec.text_to_codes(ans, codebook_size=2048, codebook_depth=2)
+        # Second span (<|mt_0005|><|mt_0006|>) is malformed for depth 1 (0006 // 2048 != 1) and skipped
+        self.assertEqual(codes, [[10, 2], [100, 52]])
+        self.assertEqual(samtok_codec.text_to_codes("There is no such object in the image."), [])
+
+    def test_convert_samtok_tokenizer_state_dict_exact_hiera_l_mapping(self):
+        from transformers import Sam2Model
+
+        cfg = samtok_codec.build_sam2_hiera_large_config()
+        with torch.device("meta"):
+            meta_sam2 = Sam2Model(cfg)
+            expected_shapes = {k: tuple(v.shape) for k, v in meta_sam2.state_dict().items()}
+
+        raw_sd = {}
+        # Build synthetic raw state_dict with exact SAMTok-v2-Tokenizer key names + ignored training keys
+        raw_sd["quantizer.codebooks.0.weight"] = torch.empty((2049, 256), device="meta")
+        raw_sd["quantizer.codebooks.1.weight"] = torch.empty((2049, 256), device="meta")
+        raw_sd["quantizer.codebooks.0.cluster_size_ema"] = torch.empty((2048,), device="meta")
+        raw_sd["deconcate.0.weight"] = torch.empty((256,), device="meta")
+        raw_sd["deconcate.0.bias"] = torch.empty((256,), device="meta")
+        raw_sd["deconcate.1.weight"] = torch.empty((512, 256), device="meta")
+        raw_sd["deconcate.1.bias"] = torch.empty((512,), device="meta")
+        raw_sd["deconcate.3.weight"] = torch.empty((512, 512), device="meta")
+        raw_sd["deconcate.3.bias"] = torch.empty((512,), device="meta")
+        raw_sd["concate.0.weight"] = torch.empty((512,), device="meta")
+        raw_sd["model.absent_box_token"] = torch.empty((1, 1, 256), device="meta")
+        raw_sd["model.sam2_model.sam_mask_encoder.mask_tokens.weight"] = torch.empty((2, 256), device="meta")
+        raw_sd["model.sam2_model.memory_attention.layers.0.norm1.weight"] = torch.empty((256,), device="meta")
+
+        for k, shape in expected_shapes.items():
+            if k == "no_memory_embedding":
+                raw_sd["model.sam2_model.no_mem_embed"] = torch.empty(shape, device="meta")
+            elif k in ("shared_image_embedding.positional_embedding", "prompt_encoder.shared_embedding.positional_embedding"):
+                raw_sd["model.sam2_model.sam_prompt_encoder.pe_layer.positional_encoding_gaussian_matrix"] = torch.empty(shape, device="meta")
+            elif k == "prompt_encoder.point_embed.weight":
+                for i in range(4):
+                    raw_sd[f"model.sam2_model.sam_prompt_encoder.point_embeddings.{i}.weight"] = torch.empty((1, 256), device="meta")
+            elif k.startswith("prompt_encoder.mask_embed."):
+                inv = {"conv1": "0", "layer_norm1": "1", "conv2": "3", "layer_norm2": "4", "conv3": "6"}
+                comp, param = k[len("prompt_encoder.mask_embed."):].split(".")
+                raw_sd[f"model.sam2_model.sam_prompt_encoder.mask_downscaling.{inv[comp]}.{param}"] = torch.empty(shape, device="meta")
+            elif k.startswith("prompt_encoder."):
+                raw_sd["model.sam2_model.sam_prompt_encoder." + k[len("prompt_encoder."):]] = torch.empty(shape, device="meta")
+            elif k.startswith("vision_encoder.backbone.patch_embed.projection."):
+                raw_sd["model.sam2_model.image_encoder.trunk.patch_embed.proj." + k[len("vision_encoder.backbone.patch_embed.projection."):]] = torch.empty(shape, device="meta")
+            elif k.startswith("vision_encoder.backbone."):
+                sub = k[len("vision_encoder.backbone."):]
+                sub = sub.replace(".layer_norm1.", ".norm1.").replace(".layer_norm2.", ".norm2.")
+                sub = sub.replace(".mlp.proj_in.", ".mlp.layers.0.").replace(".mlp.proj_out.", ".mlp.layers.1.")
+                raw_sd["model.sam2_model.image_encoder.trunk." + sub] = torch.empty(shape, device="meta")
+            elif k.startswith("vision_encoder.neck.convs."):
+                parts = k[len("vision_encoder.neck.convs."):].split(".")
+                raw_sd[f"model.sam2_model.image_encoder.neck.convs.{parts[0]}.conv.{parts[1]}"] = torch.empty(shape, device="meta")
+            elif k.startswith("mask_decoder.transformer."):
+                sub = k[len("mask_decoder.transformer."):]
+                sub = sub.replace("layer_norm_final_attn.", "norm_final_attn.")
+                sub = sub.replace(".layer_norm1.", ".norm1.").replace(".layer_norm2.", ".norm2.").replace(".layer_norm3.", ".norm3.").replace(".layer_norm4.", ".norm4.")
+                sub = sub.replace(".mlp.proj_in.", ".mlp.layers.0.").replace(".mlp.proj_out.", ".mlp.layers.1.")
+                sub = sub.replace(".o_proj.", ".out_proj.")
+                raw_sd["model.sam2_model.sam_mask_decoder.transformer." + sub] = torch.empty(shape, device="meta")
+            elif k.startswith("mask_decoder."):
+                sub = k[len("mask_decoder."):]
+                if sub.startswith("upscale_"):
+                    inv = {"upscale_conv1": "0", "upscale_layer_norm": "1", "upscale_conv2": "3"}
+                    comp, param = sub.split(".")
+                    raw_sd[f"model.sam2_model.sam_mask_decoder.output_upscaling.{inv[comp]}.{param}"] = torch.empty(shape, device="meta")
+                elif sub.startswith(("iou_prediction_head.", "pred_obj_score_head.", "output_hypernetworks_mlps.")):
+                    sub = sub.replace(".proj_in.", ".layers.0.").replace(".layers.0.", ".layers.1.").replace(".proj_out.", ".layers.2.")
+                    # Note: if .layers.0. was original, first replace turned proj_in->layers.0, then layers.0->layers.1; fix cleanly:
+                    orig_sub = k[len("mask_decoder."):]
+                    if ".proj_in." in orig_sub:
+                        sub = orig_sub.replace(".proj_in.", ".layers.0.")
+                    elif ".proj_out." in orig_sub:
+                        sub = orig_sub.replace(".proj_out.", ".layers.2.")
+                    else:
+                        sub = orig_sub.replace(".layers.0.", ".layers.1.")
+                    raw_sd["model.sam2_model.sam_mask_decoder." + sub] = torch.empty(shape, device="meta")
+                else:
+                    raw_sd["model.sam2_model.sam_mask_decoder." + sub] = torch.empty(shape, device="meta")
+
+        sam2_sd, head_sd = samtok_codec.convert_samtok_tokenizer_state_dict(raw_sd)
+        self.assertEqual(set(sam2_sd.keys()), set(expected_shapes.keys()))
+        for k, exp_shape in expected_shapes.items():
+            self.assertEqual(tuple(sam2_sd[k].shape), exp_shape, msg=f"Shape mismatch for {k}")
+        self.assertIn("codebooks.0.weight", head_sd)
+        self.assertIn("deconcate.3.bias", head_sd)
+
+    def test_samtok_codec_tiny_decode_forward(self):
+        from PIL import Image
+        from transformers import Sam2Config
+
+        tiny_cfg = Sam2Config(
+            vision_config={
+                "model_type": "sam2_vision_model",
+                "backbone_channel_list": [64, 32, 16, 8],
+                "backbone_feature_sizes": [[16, 16], [8, 8], [4, 4]],
+                "fpn_hidden_size": 32,
+                "fpn_kernel_size": 1,
+                "fpn_stride": 1,
+                "fpn_padding": 0,
+                "fpn_top_down_levels": [2, 3],
+                "num_feature_levels": 3,
+                "backbone_config": {
+                    "model_type": "sam2_hiera_det_model",
+                    "hidden_size": 8,
+                    "num_attention_heads": 1,
+                    "num_channels": 3,
+                    "image_size": [64, 64],
+                    "embed_dim_per_stage": [8, 16, 32, 64],
+                    "blocks_per_stage": [1, 1, 1, 1],
+                    "global_attention_blocks": [],
+                    "num_attention_heads_per_stage": [1, 1, 2, 2],
+                    "window_size_per_stage": [4, 4, 4, 4],
+                    "window_positional_embedding_background_size": [4, 4],
+                    "patch_kernel_size": [3, 3],
+                    "patch_stride": [4, 4],
+                    "patch_padding": [1, 1],
+                    "query_stride": [2, 2],
+                    "num_query_pool_stages": 3,
+                    "mlp_ratio": 2.0,
+                },
+            },
+            prompt_encoder_config={
+                "hidden_size": 32,
+                "image_size": 64,
+                "patch_size": 16,
+                "mask_input_channels": 8,
+                "num_point_embeddings": 4,
+                "scale": 1,
+            },
+            mask_decoder_config={
+                "hidden_size": 32,
+                "mlp_dim": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "attention_downsample_rate": 2,
+                "num_multimask_outputs": 3,
+                "iou_head_depth": 2,
+                "iou_head_hidden_dim": 32,
+            },
+        )
+        # Override CODEC_RESOLUTION temporarily to 64 for fast CPU test
+        with mock.patch.object(samtok_codec, "CODEC_RESOLUTION", 64):
+            codec = samtok_codec.SAMTokCodec(
+                sam2_config=tiny_cfg, codebook_size=16, codebook_depth=2, latent_dim=32, num_region_tokens=2
+            )
+            # Adjust deconcate width to 32 * 2 = 64 for tiny hidden_size=32
+            codec.deconcate = torch.nn.Sequential(
+                torch.nn.LayerNorm(32),
+                torch.nn.Linear(32, 64),
+                torch.nn.GELU(),
+                torch.nn.Linear(64, 64),
+            )
+            codec.eval()
+            img = Image.new("RGB", (48, 32), color=(128, 64, 200))
+            logits = codec.decode_codes(img, [[1, 2], [3, 4]], output_size=(32, 48))
+            self.assertEqual(tuple(logits.shape), (2, 32, 48))
+            self.assertTrue(torch.isfinite(logits).all())
+            self.assertEqual(tuple(codec.decode_codes(img, [], output_size=(32, 48)).shape), (0, 32, 48))
+
+    def test_vlm_target_parser_postprocess_and_node_e2e(self):
+        from PIL import Image
+
+        parsed = samtok_vlm.parse_target_spec(
+            "# comment\n\nhands :: clean detailed hands :: 1.5\nface :: sharp eyes\nxyz gizmo\n"
+        )
+        self.assertEqual(
+            parsed,
+            [
+                {"target": "hands", "prompt": "clean detailed hands", "strength": 1.5},
+                {"target": "face", "prompt": "sharp eyes", "strength": None},
+                {"target": "xyz gizmo", "prompt": "", "strength": None},
+            ],
+        )
+
+        raw_logits = torch.full((32, 32), -5.0)
+        raw_logits[12:20, 12:20] = 5.0
+        m_hard = samtok_vlm.postprocess_mask(raw_logits, threshold=0.0, dilate_px=2, feather_px=2)
+        self.assertGreater(m_hard[10, 10].item(), 0.0)
+        self.assertLess(m_hard[0, 0].item(), 1e-4)
+
+        # decode_latent_to_pil with image and mock VAE (4D and 5D)
+        img_t = torch.rand(1, 32, 48, 3)
+        pils, hw = samtok_vlm.decode_latent_to_pil(image=img_t)
+        self.assertEqual((len(pils), hw), (1, (32, 48)))
+
+        mock_vae = SimpleNamespace(decode=lambda s: torch.rand(s.shape[0], 32, 48, 3))
+        pils_v, hw_v = samtok_vlm.decode_latent_to_pil(latent={"samples": torch.zeros(1, 16, 1, 4, 6)}, vae=mock_vae)
+        self.assertEqual((len(pils_v), hw_v), (1, (32, 48)))
+
+        # End-to-end AutoRoundSAMTokRegions with mocked VLM + codec + CLIP
+        self.assertEqual(samtok_vlm.format_segmentation_prompt("hands", "std"), "Please segment: hands")
+        self.assertEqual(
+            samtok_vlm.format_segmentation_prompt("hands", "multi"),
+            "Segment all matching regions, or say none: hands",
+        )
+        self.assertEqual(
+            samtok_vlm.format_segmentation_prompt("hands", "v2"),
+            "Segment all matching COCO instances, or say none: hands",
+        )
+        self.assertEqual(samtok_vlm.format_segmentation_prompt("hands", "res"), "Please segment hands in this image.")
+
+        seen_msgs = []
+        seen_thinking = []
+        seen_max_tokens = []
+
+        class _DummyVLM:
+            def __init__(self):
+                self._p = torch.nn.Parameter(torch.zeros(1))
+                self.calls = 0
+
+            def parameters(self):
+                return iter([self._p])
+
+            def generate(self, **kwargs):
+                self.calls += 1
+                seen_max_tokens.append(kwargs.get("max_new_tokens"))
+                return torch.cat([kwargs["input_ids"], torch.tensor([[100 + self.calls]])], dim=1)
+
+        class _DummyProcessor:
+            def apply_chat_template(self, messages, **kw):
+                seen_msgs.append(messages[0])
+                seen_thinking.append(kw.get("enable_thinking"))
+                return SimpleNamespace(
+                    input_ids=torch.ones((1, 4), dtype=torch.long),
+                    to=lambda _dev: {"input_ids": torch.ones((1, 4), dtype=torch.long)},
+                )
+
+            def decode(self, ids, **_kw):
+                val = int(ids[0].item())
+                if val == 101:
+                    return "<|mt_start|><|mt_0001|><|mt_2049|><|mt_end|>"
+                return "There is no such object in the image."
+
+        class _DummyCodec:
+            codebook_size = 2048
+            codebook_depth = 2
+
+            def decode_codes(self, _pil, codes, output_size=None, **_kw):
+                h, w = output_size
+                out = torch.full((len(codes), h, w), -5.0)
+                out[:, 4:12, 4:12] = 5.0
+                return out
+
+        class _DummyClip:
+            def tokenize(self, text):
+                return text
+
+            def encode_from_tokens_scheduled(self, tokens):
+                return [[torch.full((1, 3, 16), float(len(tokens))), {"source": tokens}]]
+
+        node = samtok_init.AutoRoundSAMTokRegions()
+        with (
+            mock.patch.object(samtok_init, "get_or_load_samtok_vlm", return_value=(_DummyVLM(), _DummyProcessor())),
+            mock.patch.object(samtok_init, "get_or_load_samtok_codec", return_value=_DummyCodec()),
+            mock.patch.object(samtok_init, "offload_samtok_models") as off_mock,
+        ):
+            reg_cond, union_mask, preview = node.run(
+                samtok_model="MSALabPKU/SAMTok-v2-2B",
+                tokenizer_model="MSALabPKU/SAMTok-v2-Tokenizer",
+                targets="hands :: clean fingers :: 1.4\nmissing_obj :: ignored",
+                default_strength=1.0,
+                dilate_px=0,
+                feather_px=0,
+                offload_to_cpu=True,
+                image=torch.rand(1, 24, 32, 3),
+                clip=_DummyClip(),
+            )
+        off_mock.assert_called_once()
+        self.assertTrue(all("samtok_seg" not in m for m in seen_msgs))
+        self.assertTrue(all(t is True for t in seen_thinking))
+        self.assertTrue(all(mt >= 512 for mt in seen_max_tokens))
+        self.assertEqual(len(reg_cond), 1)
+        self.assertEqual(reg_cond[0][1]["source"], "clean fingers")
+        self.assertAlmostEqual(reg_cond[0][1]["mask_strength"], 1.4, places=5)
+        self.assertEqual(tuple(union_mask.shape), (1, 24, 32))
+        self.assertEqual(tuple(preview.shape), (1, 24, 32, 3))
+        self.assertGreaterEqual(float(preview.min().item()), 0.0)
+        self.assertLessEqual(float(preview.max().item()), 1.0)
+
+    def test_build_regional_attn_bias(self):
+        import math
+
+        m1 = torch.zeros((1, 4, 1))
+        m1[:, 0, 0] = 1.0
+        m1[:, 1, 0] = 0.25
+        bias = samtok_xattn.build_regional_attn_bias(
+            [m1], [1.5], global_len=3, reg_lens=[2], global_suppress=2.0, mask_mode="soft_log",
+            device=torch.device("cpu"), dtype=torch.float32, batch_size=1,
+        )
+        self.assertEqual(tuple(bias.shape), (1, 1, 4, 5))
+        self.assertAlmostEqual(bias[0, 0, 0, 0].item(), -2.0, places=5)
+        self.assertAlmostEqual(bias[0, 0, 0, 3].item(), math.log(1.5), places=4)
+        self.assertAlmostEqual(bias[0, 0, 1, 3].item(), math.log(0.25 * 1.5), places=4)
+        self.assertLess(bias[0, 0, 2, 3].item(), -1000.0)
+
+    def test_anima_regional_xattn_and_nag_composition_both_orders(self):
+        class _DummyAnimaCrossAttn(torch.nn.Module):
+            def __init__(self, dim=16, n_heads=2):
+                super().__init__()
+                self.n_heads = n_heads
+                self.head_dim = dim // n_heads
+                self.q_proj = torch.nn.Linear(dim, dim, bias=False)
+                self.k_proj = torch.nn.Linear(dim, dim, bias=False)
+                self.v_proj = torch.nn.Linear(dim, dim, bias=False)
+                self.k_norm = torch.nn.Identity()
+                self.output_proj = torch.nn.Linear(dim, dim, bias=False)
+
+            def compute_qkv(self, x, context, rope_emb=None, transformer_options=None):
+                b, lq, _ = x.shape
+                lk = context.shape[1]
+                q = self.q_proj(x).view(b, lq, self.n_heads, self.head_dim)
+                k = self.k_norm(self.k_proj(context).view(b, lk, self.n_heads, self.head_dim))
+                v = self.v_proj(context).view(b, lk, self.n_heads, self.head_dim)
+                return q, k, v
+
+            def forward(self, x, context=None, mask=None, rope_emb=None, transformer_options=None, **kwargs):
+                q, k, v = self.compute_qkv(x, context, rope_emb=rope_emb, transformer_options=transformer_options)
+                z = nag_anima.optimized_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), self.n_heads, mask=mask, skip_reshape=True)
+                return self.output_proj(z)
+
+        class _DummyAnimaBlock(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cross_attn = _DummyAnimaCrossAttn()
+
+        class _DummyAnimaDM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.patch_spatial = 2
+                self.model_sampling = SimpleNamespace(percent_to_sigma=lambda p: 1.0 - float(p))
+                self.blocks = torch.nn.ModuleList([_DummyAnimaBlock()])
+
+            def preprocess_text_embeds(self, ctx, t5_ids=None, t5xxl_weights=None):
+                return ctx
+
+            def forward(self, x, timestep, context=None, transformer_options=None, **kwargs):
+                b, _, h, w = x.shape
+                tokens = F.avg_pool2d(x.mean(dim=1, keepdim=True), 2).expand(b, 16, h // 2, w // 2).flatten(2).transpose(1, 2)
+                key = "diffusion_model.blocks.0.cross_attn.forward"
+                fn = self._patcher.object_patches.get(key, self.blocks[0].cross_attn.forward)
+                return fn(tokens, context=context, transformer_options=transformer_options)
+
+        def _fake_opt_attn(q, k, v, heads, mask=None, skip_reshape=False, **_kw):
+            # q: (B, H, Lq, D), k/v: (B, H, Lk, D)
+            scale = q.shape[-1] ** -0.5
+            scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+            if mask is not None:
+                scores = scores + mask
+            attn = torch.softmax(scores, dim=-1)
+            out = torch.matmul(attn, v)
+            return out.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+
+        mask_reg = torch.zeros((1, 4, 4))
+        mask_reg[:, :2, :2] = 1.0  # top-left quadrant only
+        reg_cond = [[torch.ones((1, 2, 16)) * 2.0, {"mask": mask_reg, "mask_strength": 1.0}]]
+        neg_cond = [[torch.ones((1, 2, 16)) * -1.0, {"mask": mask_reg, "mask_strength": 1.0}]]
+        pos_ctx = torch.ones((1, 3, 16)) * 0.25
+        x_in = torch.randn((1, 4, 8, 8))
+
+        with (
+            mock.patch.object(nag_anima, "optimized_attention", side_effect=_fake_opt_attn),
+            mock.patch.object(samtok_xattn, "optimized_attention", side_effect=_fake_opt_attn),
+        ):
+            # Test 1: Regional-only vs baseline (unmasked quadrant differs only where mask==1, or matches global where mask==0)
+            dm_base = _DummyAnimaDM()
+            mp_base = _DummyAnimaPatcher(dm_base)
+            dm_base._patcher = mp_base
+            out_base = dm_base(x_in, torch.tensor([1.0]), context=pos_ctx, transformer_options={})
+
+            # Test 2: Regional + NAG in both patch orders must produce identical output
+            outputs = []
+            for order in ("reg_first", "nag_first"):
+                dm = _DummyAnimaDM()
+                # Copy weights from dm_base so outputs are directly comparable
+                dm.load_state_dict(dm_base.state_dict())
+                mp = _DummyAnimaPatcher(dm)
+                dm._patcher = mp
+                if order == "reg_first":
+                    samtok_xattn.apply_regional_xattn(mp, reg_cond, strength=1.0, start_percent=0.0, end_percent=1.0)
+                    nag_anima.apply_anima_nag(mp, neg_cond, 3.0, 2.5, 0.5, 0.0, 1.0)
+                else:
+                    nag_anima.apply_anima_nag(mp, neg_cond, 3.0, 2.5, 0.5, 0.0, 1.0)
+                    samtok_xattn.apply_regional_xattn(mp, reg_cond, strength=1.0, start_percent=0.0, end_percent=1.0)
+
+                def _exec(x, t, c_concat=None, c_crossattn=None, control=None, to=None, **kw):
+                    def _dm_exec(xx, tt, **dkw):
+                        return dm(xx, tt, **dkw)
+                    dm_wraps = [w for wl in mp.wrappers[comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL].values() for w in wl]
+                    fn = _dm_exec
+                    for w_fn in reversed(dm_wraps):
+                        prev = fn
+                        fn = (lambda wf, pf: lambda *a, **k: wf(pf, *a, **k))(w_fn, prev)
+                    return fn(x, t, context=c_crossattn, transformer_options=to)
+
+                app_wraps = [w for wl in mp.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL].values() for w in wl]
+                run_fn = _exec
+                for w_fn in reversed(app_wraps):
+                    prev = run_fn
+                    run_fn = (lambda wf, pf: lambda *a, **k: wf(pf, *a, **k))(w_fn, prev)
+                out = run_fn(x_in, torch.tensor([0.5]), None, pos_ctx, None, {})
+                outputs.append(out)
+
+            torch.testing.assert_close(outputs[0], outputs[1], rtol=1e-5, atol=1e-5)
+            # Unmasked bottom-right tokens (index 15 = row 3, col 3) must match out_base!
+            torch.testing.assert_close(outputs[0][:, 15], out_base[:, 15], rtol=1e-5, atol=1e-5)
+            # Masked top-left token (index 0) must differ from out_base!
+            self.assertFalse(torch.allclose(outputs[0][:, 0], out_base[:, 0], atol=1e-4))
+
+    def test_fovea_semantic_mask_integration(self):
+        d_prev = torch.zeros(1, 16, 8, 8)
+        d_cur = torch.randn(1, 16, 8, 8) * 0.2
+
+        # Regression: semantic_mask=None matches existing behavior
+        m_none = higs_mod.compute_fovea_mask(d_cur, d_prev, blur_passes=1, spatial_weight=0.25)
+        m_zero_w = higs_mod.compute_fovea_mask(
+            d_cur, d_prev, blur_passes=1, spatial_weight=0.25,
+            semantic_mask=torch.ones(1, 16, 16), semantic_weight=0.0,
+        )
+        torch.testing.assert_close(m_none, m_zero_w)
+
+        # All-zero semantic mask with semantic_weight=1.0 stays zero (no div-by-zero)
+        m_all_zero = higs_mod.compute_fovea_mask(
+            d_cur, None, blur_passes=1, spatial_weight=0.0,
+            semantic_mask=torch.zeros(1, 16, 16), semantic_weight=1.0,
+        )
+        self.assertEqual(float(m_all_zero.max().item()), 0.0)
+
+        # 5D semantic mask focuses energy on top-left corner at step 0
+        sem = torch.zeros(1, 16, 16)
+        sem[:, :8, :8] = 1.0
+        d_5d = torch.zeros(1, 16, 1, 8, 8)
+        m_5d = higs_mod.compute_fovea_mask(
+            d_5d, None, blur_passes=1, spatial_weight=0.0,
+            semantic_mask=sem, semantic_weight=1.0,
+        )
+        self.assertEqual(tuple(m_5d.shape), (1, 1, 1, 8, 8))
+        self.assertGreater(float(m_5d[0, 0, 0, 1, 1].item()), 0.8)
+        self.assertLess(float(m_5d[0, 0, 0, 6, 6].item()), 0.1)
+
+        # SamplerFoveatedFlow accepts fovea_mask + fovea_mask_weight
+        out = foveated_mod.SamplerFoveatedFlow.execute({"preset": "balanced"}, fovea_mask=sem, fovea_mask_weight=0.6)
+        ks = out[0] if isinstance(out, tuple) else out.args[0]
+        self.assertEqual(ks.extra_options["fovea_mask_weight"], 0.6)
+        self.assertIs(ks.extra_options["fovea_mask"], sem)
+
+    def test_w8a8_compressed_tensors_loader_and_patch(self):
+        import json
+        import tempfile
+        from safetensors.torch import save_file
+        from transformers import AutoModelForCausalLM, Qwen2Config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. is_w8a8_compressed_tensors_folder detection checks
+            cfg_w4 = {"quantization_config": {"quant_method": "auto-round", "bits": 4}}
+            with open(os.path.join(tmpdir, "config.json"), "w") as f:
+                json.dump(cfg_w4, f)
+            self.assertFalse(encoder_mod.is_w8a8_compressed_tensors_folder(tmpdir))
+
+            cfg_fp8 = {
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "config_groups": {"g0": {"weights": {"num_bits": 8, "type": "float"}}},
+                }
+            }
+            with open(os.path.join(tmpdir, "config.json"), "w") as f:
+                json.dump(cfg_fp8, f)
+            self.assertFalse(encoder_mod.is_w8a8_compressed_tensors_folder(tmpdir))
+
+            # 2. Build a real tiny Qwen2 model (2 layers: layer 0 BF16, layer 1 INT8 compressed-tensors)
+            qcfg = Qwen2Config(
+                vocab_size=32,
+                hidden_size=16,
+                intermediate_size=32,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                tie_word_embeddings=True,
+            )
+            ref_model = AutoModelForCausalLM.from_config(qcfg, dtype=torch.bfloat16)
+            ref_model.eval()
+            ref_sd = {k: v.clone() for k, v in ref_model.state_dict().items()}
+
+            # Quantize layer 1 linears to symmetric INT8 + (out, 1) scale + zero_point=0
+            saved_sd = {}
+            for k, v in ref_sd.items():
+                if k.startswith("model.layers.1.") and k.endswith(".weight") and v.ndim == 2:
+                    prefix = k[: -len(".weight")]
+                    w_f = v.float()
+                    sc = w_f.abs().amax(dim=1, keepdim=True).clamp(min=1e-6) / 127.0
+                    w_i8 = (w_f / sc).round().clamp(-127, 127).to(torch.int8)
+                    saved_sd[k] = w_i8
+                    saved_sd[f"{prefix}.weight_scale"] = sc.to(torch.float32)
+                    saved_sd[f"{prefix}.weight_zero_point"] = torch.zeros_like(sc, dtype=torch.int8)
+                    # Update ref_sd to exact dequantized weights for numerical comparison
+                    ref_sd[k] = (w_i8.float() * sc).to(torch.bfloat16)
+                elif k != "lm_head.weight":
+                    saved_sd[k] = v
+
+            ref_model.load_state_dict(ref_sd, strict=False)
+            save_file(saved_sd, os.path.join(tmpdir, "model.safetensors"))
+
+            cfg_dict = qcfg.to_dict()
+            cfg_dict["quantization_config"] = {
+                "quant_method": "compressed-tensors",
+                "config_groups": {
+                    "group_0": {
+                        "weights": {"num_bits": 8, "type": "int", "symmetric": True},
+                        "input_activations": {"num_bits": 8, "type": "int", "dynamic": True},
+                    }
+                },
+            }
+            with open(os.path.join(tmpdir, "config.json"), "w") as f:
+                json.dump(cfg_dict, f)
+            with open(os.path.join(tmpdir, "generation_config.json"), "w") as f:
+                json.dump({"max_new_tokens": 16}, f)
+
+            self.assertTrue(encoder_mod.is_w8a8_compressed_tensors_folder(tmpdir))
+            loaded = encoder_mod.load_w8a8_hf_model(tmpdir, AutoModelForCausalLM, torch.device("cpu"))
+            self.assertIsInstance(loaded.model.layers[0].mlp.gate_proj, torch.nn.Linear)
+            self.assertIsInstance(loaded.model.layers[1].mlp.gate_proj, w8_mod.HipW8A8Linear)
+            self.assertEqual(loaded.model.layers[1].mlp.gate_proj.weight.dtype, torch.int8)
+            self.assertEqual(loaded.model.layers[1].mlp.gate_proj.weight_scale.ndim, 1)
+            self.assertEqual(loaded.model.layers[1].mlp.gate_proj.weight_scale.dtype, torch.float32)
+
+            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            with torch.no_grad():
+                out_ref = ref_model(ids).logits
+                out_loaded = loaded(ids).logits
+            torch.testing.assert_close(out_loaded, out_ref, rtol=1e-3, atol=1e-3)
+
+            # Non-zero asymmetric zero_point must be rejected
+            saved_bad = dict(saved_sd)
+            saved_bad["model.layers.1.mlp.gate_proj.weight_zero_point"] = torch.ones_like(
+                saved_bad["model.layers.1.mlp.gate_proj.weight_zero_point"]
+            )
+            save_file(saved_bad, os.path.join(tmpdir, "model.safetensors"))
+            with self.assertRaises(ValueError):
+                encoder_mod.load_w8a8_hf_model(tmpdir, AutoModelForCausalLM, torch.device("cpu"))
+
+        # 3. _patch_autoround_clip_linears swaps pre-loaded mock W8A8 modules to HipW8A8Linear
+        class _MockCTLinear(torch.nn.Module):
+            def __init__(self, w_i8, sc, bias):
+                super().__init__()
+                self.register_buffer("weight", w_i8)
+                self.register_buffer("weight_scale", sc)
+                self.register_buffer("bias", bias)
+
+        w_i8 = torch.randint(-64, 64, (8, 16), dtype=torch.int8)
+        sc = torch.full((8, 1), 0.05, dtype=torch.float32)
+        bias = torch.randn((8,), dtype=torch.bfloat16) * 0.1
+        wrapper = torch.nn.Module()
+        wrapper.proj = _MockCTLinear(w_i8, sc, bias)
+        swapped = encoder_mod._patch_autoround_clip_linears(wrapper)
+        self.assertEqual(swapped, 1)
+        self.assertIsInstance(wrapper.proj, w8_mod.HipW8A8Linear)
+        x_t = torch.randn((2, 16), dtype=torch.bfloat16)
+        expected = torch.nn.functional.linear(x_t, (w_i8.float() * sc).to(torch.bfloat16), bias)
+        torch.testing.assert_close(wrapper.proj(x_t), expected, rtol=2e-2, atol=7e-2)
+
+    def test_samtok_vlm_resize_and_shared_prefix_cache(self):
+        from PIL import Image
+
+        big = Image.new("RGB", (1344, 1776), color=(20, 40, 60))
+        resized = samtok_vlm._resize_for_vlm(big, 512)
+        self.assertEqual(max(resized.size), 512)
+        self.assertEqual(resized.size, (387, 512))
+        self.assertIs(samtok_vlm._resize_for_vlm(resized, 512), resized)
+
+        seen_vlm_sizes = []
+        seen_codec_sizes = []
+        prefill_calls = []
+        gen_caches = []
+
+        class _DummyPrefixVLM:
+            def __init__(self):
+                self._p = torch.nn.Parameter(torch.zeros(1))
+                self.model = SimpleNamespace(rope_deltas=torch.tensor([[3]]))
+                self.calls = 0
+
+            def parameters(self):
+                return iter([self._p])
+
+            def __call__(self, **kwargs):
+                prefill_calls.append(kwargs["input_ids"].shape[1])
+                return SimpleNamespace(past_key_values={"k": torch.ones(1, 2, 3)})
+
+            def generate(self, **kwargs):
+                self.calls += 1
+                pkv = kwargs.get("past_key_values")
+                gen_caches.append(pkv)
+                if pkv is not None:
+                    pkv["k"].add_(self.calls)  # Mutate clone; must not leak to prefix_cache
+                return torch.cat([kwargs["input_ids"], torch.tensor([[200 + self.calls]])], dim=1)
+
+        class _DummyProc:
+            def apply_chat_template(self, messages, **_kw):
+                img = messages[0]["content"][0]["image"]
+                seen_vlm_sizes.append(img.size)
+                txt = messages[0]["content"][1]["text"]
+                # Shared prefix of length 20 followed by 2 target-specific tokens
+                suffix = 1 if "hands" in txt else 2
+                ids = torch.cat([torch.arange(1, 21, dtype=torch.long), torch.tensor([100 + suffix, 101])])
+                return SimpleNamespace(
+                    input_ids=ids.unsqueeze(0),
+                    attention_mask=torch.ones((1, 22), dtype=torch.long),
+                    pixel_values=torch.zeros((4, 12)),
+                    image_grid_thw=torch.tensor([[1, 2, 2]]),
+                    to=lambda _dev: {"input_ids": ids.unsqueeze(0), "attention_mask": torch.ones((1, 22), dtype=torch.long)},
+                )
+
+            def decode(self, ids, **_kw):
+                return "<|mt_start|><|mt_0001|><|mt_2049|><|mt_end|>"
+
+        class _DummyCodec:
+            codebook_size = 2048
+            codebook_depth = 2
+
+            def decode_codes(self, pil, codes, output_size=None, **_kw):
+                seen_codec_sizes.append(pil.size)
+                h, w = output_size
+                out = torch.full((len(codes), h, w), -5.0)
+                out[:, 2:8, 2:8] = 5.0
+                return out
+
+        targets = samtok_vlm.parse_target_spec("hands\nface")
+        masks, union_m, _ = samtok_vlm.segment_targets(
+            _DummyPrefixVLM(),
+            _DummyProc(),
+            _DummyCodec(),
+            big,
+            targets,
+            vlm_max_side=512,
+        )
+        self.assertEqual(len(masks), 2)
+        self.assertEqual(seen_vlm_sizes, [(387, 512), (387, 512)])
+        self.assertEqual(seen_codec_sizes, [(1344, 1776)])
+        self.assertEqual(prefill_calls, [20])
+        self.assertEqual(len(gen_caches), 2)
+        # Ensure each generate got an isolated clone of prefix_cache (original was 1.0, clone 0 became 2.0, clone 1 became 3.0)
+        self.assertEqual(float(gen_caches[0]["k"][0, 0, 0].item()), 2.0)
+        self.assertEqual(float(gen_caches[1]["k"][0, 0, 0].item()), 3.0)
+        self.assertEqual(tuple(union_m.shape), (1, 1776, 1344))
+
+    def test_w8a8_gemv_and_qwen35_triton_kernels_gpu(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA/ROCm not available")
+
+        dev = torch.device("cuda")
+        torch.manual_seed(0)
+
+        # 1. HipW8A8Linear M=1..4 GEMV kernel parity
+        for M in (1, 2, 4):
+            for N, K in ((512, 2048), (2048, 2048)):
+                lin = w8_mod.HipW8A8Linear(K, N, bias=True).to(dev)
+                w_i8 = torch.randint(-64, 64, (N, K), dtype=torch.int8, device=dev)
+                w_sc = (torch.rand((N,), dtype=torch.float32, device=dev) * 0.05 + 0.01)
+                bias = torch.randn((N,), dtype=torch.bfloat16, device=dev) * 0.1
+                lin.weight.copy_(w_i8)
+                lin.weight_scale.copy_(w_sc)
+                lin.bias.copy_(bias)
+
+                x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 0.5
+                y = lin(x)
+                x_i8, x_sc = w8_mod.quantize_row_int8(x)
+                y_ref = (
+                    torch.matmul(x_i8.float(), w_i8.t().float()) * (x_sc[:, None] * w_sc[None, :])
+                    + bias.float()[None, :]
+                ).to(torch.bfloat16)
+                torch.testing.assert_close(y, y_ref, rtol=1e-2, atol=2e-2)
+
+        # 2. _invert_unit_tril_64 parity
+        L_mat = (torch.randn((4, 64, 64), device=dev, dtype=torch.float32) * 0.1).tril(-1)
+        L_full = L_mat + torch.eye(64, device=dev, dtype=torch.float32)
+        rhs = torch.randn((4, 64, 32), device=dev, dtype=torch.float32)
+        ref_sol = torch.linalg.solve_triangular(L_full, rhs, upper=False, unitriangular=True)
+        triton_sol = q35_triton._invert_unit_tril_64(L_full) @ rhs
+        torch.testing.assert_close(triton_sol, ref_sol, rtol=1e-4, atol=1e-4)
+
+        # 3. Qwen3.5 Triton causal_conv1d + GatedDeltaNet parity against HF reference
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
+        orig_conv_fn = q35_triton._ORIG_FUNCS.get("causal_conv1d_fn", q35.causal_conv1d_fn)
+        orig_conv_upd = q35_triton._ORIG_FUNCS.get("causal_conv1d_update", q35.causal_conv1d_update)
+        orig_rec = q35_triton._ORIG_FUNCS.get("recurrent_gdn", q35.torch_recurrent_gated_delta_rule)
+        orig_chunk = q35_triton._ORIG_FUNCS.get("chunk_gdn", q35.torch_chunk_gated_delta_rule)
+
+        # causal_conv1d_fn
+        x_c = torch.randn((2, 256, 75), device=dev, dtype=torch.bfloat16)
+        w_c = torch.randn((256, 4), device=dev, dtype=torch.bfloat16)
+        b_c = torch.randn((256,), device=dev, dtype=torch.bfloat16)
+        y_c_ref = orig_conv_fn(x_c, w_c, bias=b_c, activation="silu")
+        y_c_tri = q35_triton.triton_causal_conv1d_fn(x_c, w_c, bias=b_c, activation="silu")
+        torch.testing.assert_close(y_c_tri, y_c_ref, rtol=2e-2, atol=2e-2)
+
+        # causal_conv1d_update
+        x_u = torch.randn((2, 256, 1), device=dev, dtype=torch.bfloat16)
+        st_ref = torch.randn((2, 256, 4), device=dev, dtype=torch.bfloat16)
+        st_tri = st_ref.clone()
+        y_u_ref = orig_conv_upd(x_u, st_ref, w_c, bias=b_c, activation="silu")
+        y_u_tri = q35_triton.triton_causal_conv1d_update(x_u, st_tri, w_c, bias=b_c, activation="silu")
+        torch.testing.assert_close(y_u_tri, y_u_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(st_tri, st_ref, rtol=1e-4, atol=1e-4)
+
+        # recurrent_gdn (L=1 and L=12 with initial_state)
+        for L_rec in (1, 12):
+            q_r = torch.randn((1, L_rec, 8, 128), device=dev, dtype=torch.bfloat16)
+            k_r = torch.randn((1, L_rec, 8, 128), device=dev, dtype=torch.bfloat16)
+            v_r = torch.randn((1, L_rec, 8, 128), device=dev, dtype=torch.bfloat16)
+            g_r = -torch.rand((1, L_rec, 8), device=dev, dtype=torch.float32) * 0.2
+            beta_r = torch.sigmoid(torch.randn((1, L_rec, 8), device=dev, dtype=torch.bfloat16))
+            s0 = torch.randn((1, 8, 128, 128), device=dev, dtype=torch.float32) * 0.05
+            o_ref, s_ref = orig_rec(
+                q_r, k_r, v_r, g=g_r, beta=beta_r, initial_state=s0.clone(),
+                output_final_state=True, use_qk_l2norm_in_kernel=True,
+            )
+            o_tri, s_tri = q35_triton.triton_recurrent_gated_delta_rule(
+                q_r, k_r, v_r, g=g_r, beta=beta_r, initial_state=s0.clone(),
+                output_final_state=True, use_qk_l2norm_in_kernel=True,
+            )
+            torch.testing.assert_close(o_tri, o_ref, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(s_tri, s_ref, rtol=1e-3, atol=1e-3)
+
+        # chunk_gdn (non-multiple of 64: L=160)
+        q_ch = torch.randn((1, 160, 8, 128), device=dev, dtype=torch.bfloat16)
+        k_ch = torch.randn((1, 160, 8, 128), device=dev, dtype=torch.bfloat16)
+        v_ch = torch.randn((1, 160, 8, 128), device=dev, dtype=torch.bfloat16)
+        g_ch = -torch.rand((1, 160, 8), device=dev, dtype=torch.float32) * 0.2
+        beta_ch = torch.sigmoid(torch.randn((1, 160, 8), device=dev, dtype=torch.bfloat16))
+        o_ch_ref, s_ch_ref = orig_chunk(
+            q_ch, k_ch, v_ch, g=g_ch, beta=beta_ch, chunk_size=64,
+            output_final_state=True, use_qk_l2norm_in_kernel=True,
+        )
+        o_ch_tri, s_ch_tri = q35_triton.triton_chunk_gated_delta_rule(
+            q_ch, k_ch, v_ch, g=g_ch, beta=beta_ch, chunk_size=64,
+            output_final_state=True, use_qk_l2norm_in_kernel=True,
+        )
+        torch.testing.assert_close(o_ch_tri, o_ch_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(s_ch_tri, s_ch_ref, rtol=1e-2, atol=1e-2)
+
+    def test_apply_exclusive_carveout(self):
+        from PIL import Image
+
+        face = torch.zeros((16, 16), dtype=torch.float32)
+        face[1:13, 1:13] = 1.0  # large mask (area 144)
+
+        hairpin = torch.zeros((16, 16), dtype=torch.float32)
+        hairpin[2:5, 2:5] = 1.0
+        hairpin[5, 2:5] = 0.5  # feathered edge inside face
+
+        disjoint = torch.zeros((16, 16), dtype=torch.float32)
+        disjoint[14:16, 14:16] = 1.0
+
+        carved = samtok_vlm.apply_exclusive_carveout([face, hairpin, None, disjoint])
+        c_face, c_pin, c_none, c_dis = carved
+        self.assertIsNone(c_none)
+        # Smaller hairpin stays completely intact
+        torch.testing.assert_close(c_pin, hairpin)
+        # Disjoint mask stays completely intact
+        torch.testing.assert_close(c_dis, disjoint)
+        # Face is carved cleanly inside hairpin, transitions at 0.5, stays 1.0 outside
+        self.assertEqual(float(c_face[3, 3].item()), 0.0)
+        self.assertAlmostEqual(float(c_face[5, 3].item()), 0.5, places=5)
+        self.assertEqual(float(c_face[10, 10].item()), 1.0)
+
+        # Also verify segment_targets keeps union_mask solid 1.0 across overlap when exclusive_regions=True
+        class _DummyVLM:
+            def __init__(self):
+                self._p = torch.nn.Parameter(torch.zeros(1))
+
+            def parameters(self):
+                return iter([self._p])
+
+            def generate(self, **kwargs):
+                return torch.cat([kwargs["input_ids"], torch.tensor([[101]])], dim=1)
+
+        class _DummyProc:
+            def __init__(self):
+                self.n = 0
+
+            def apply_chat_template(self, messages, **_kw):
+                self.n += 1
+                idx = self.n
+                return SimpleNamespace(
+                    input_ids=torch.tensor([[1, 2, 3, idx]], dtype=torch.long),
+                    to=lambda _dev: {"input_ids": torch.tensor([[1, 2, 3, idx]], dtype=torch.long)},
+                )
+
+            def decode(self, ids, **_kw):
+                return "<|mt_start|><|mt_0001|><|mt_2049|><|mt_end|>"
+
+        class _DummyCodec:
+            codebook_size = 2048
+            codebook_depth = 2
+
+            def decode_codes(self, _pil, codes, output_size=None, **_kw):
+                h, w = output_size
+                out = torch.full((len(codes), h, w), -5.0)
+                out[0, 2:14, 2:14] = 5.0  # big
+                out[1, 4:7, 4:7] = 5.0    # small inside big
+                return out
+
+        im = Image.new("RGB", (16, 16))
+        masks, union_m, _ = samtok_vlm.segment_targets(
+            _DummyVLM(), _DummyProc(), _DummyCodec(), im,
+            samtok_vlm.parse_target_spec("face\nhairpin"),
+            exclusive_regions=True,
+        )
+        self.assertEqual(float(masks[0][5, 5].item()), 0.0)
+        self.assertEqual(float(masks[1][5, 5].item()), 1.0)
+        self.assertEqual(float(union_m[0, 5, 5].item()), 1.0)
+
+
+class TestUpgradesAndPolish(unittest.TestCase):
+    def test_moss_regional_xattn_and_nag_cooperation_both_orders(self):
+        nag_pkg = importlib.import_module(f"{_PKG_NAME}.nag")
+        reg_xattn = importlib.import_module(f"{_PKG_NAME}.samtok.regional_xattn")
+        AutoRoundNAG = nag_pkg.AutoRoundNAG
+        AutoRoundRegionalXAttn = reg_xattn.AutoRoundRegionalXAttn
+
+        class _DummyMossLayer(torch.nn.Module):
+            def __init__(self, d=32, heads=4):
+                super().__init__()
+                import comfy.ops
+                self.num_heads = heads
+                self.fused_qkv = False
+                self.comfy_attention = None
+                self.norm1 = comfy.ops.disable_weight_init.RMSNorm(d, eps=1e-6)
+                self.norm2 = comfy.ops.disable_weight_init.RMSNorm(d, eps=1e-6)
+                self.q_norm = comfy.ops.disable_weight_init.RMSNorm(d // heads, eps=1e-6)
+                self.k_norm = comfy.ops.disable_weight_init.RMSNorm(d // heads, eps=1e-6)
+                for n in (self.norm1, self.norm2, self.q_norm, self.k_norm):
+                    torch.nn.init.ones_(n.weight)
+                self.proj = torch.nn.ModuleDict({
+                    "q": torch.nn.Linear(d, d, bias=False),
+                    "k": torch.nn.Linear(d, d, bias=False),
+                    "v": torch.nn.Linear(d, d, bias=False),
+                    "o": torch.nn.Linear(d, d, bias=False),
+                    "ffn_up_gate": torch.nn.Linear(d, 2 * d, bias=False),
+                    "ffn_down": torch.nn.Linear(d, d, bias=False),
+                })
+
+            def forward(self, x, mod, pe, transformer_options=None, ref=None, ref_kv=None, kv_out=None, mask=None):
+                return x
+
+        class _DummyMossDM(torch.nn.Module):
+            def __init__(self, d=32, heads=4):
+                super().__init__()
+                self.patch_size = 1
+                self.shared_block_modulation = True
+                self.layers = torch.nn.ModuleList([_DummyMossLayer(d, heads) for _ in range(2)])
+
+            def rope(self, h, w, txt_len, dev, transformer_options, f_offset=0):
+                n = h * w if (h and w) else txt_len
+                return torch.eye(2, device=dev).view(1, 1, 1, 1, 2, 2).expand(1, n, 1, 4, 2, 2).contiguous()
+
+            def text_embedder(self, cond, pe, transformer_options, mask=None):
+                return cond
+
+            def forward(self, x, timestep, context=None, transformer_options=None, **kwargs):
+                b, c, h, w = x.shape
+                img = torch.zeros((b, h * w, 32), device=x.device, dtype=x.dtype)
+                seq = torch.cat([img, context], dim=1)
+                mod = [torch.zeros((b, 1, 32), device=x.device, dtype=x.dtype) for _ in range(6)]
+                pe = torch.eye(2, device=x.device, dtype=x.dtype).view(1, 1, 1, 1, 2, 2).expand(b, seq.shape[1], 1, 4, 2, 2).contiguous()
+                for layer in self.layers:
+                    seq = layer(seq, mod, pe, transformer_options=transformer_options)
+                return seq[:, : h * w].transpose(1, 2).reshape(b, c, h, w)
+
+        class _MossPatcher:
+            def __init__(self):
+                self.model = SimpleNamespace(
+                    diffusion_model=_DummyMossDM(),
+                    model_sampling=SimpleNamespace(percent_to_sigma=lambda p: 1.0 - float(p)),
+                )
+                self.model_options = {"transformer_options": {}}
+                self.wrappers = {}
+                self.callbacks = {}
+                self.object_patches = {}
+
+            def clone(self):
+                p = _MossPatcher()
+                p.model = self.model
+                p.wrappers = {k: {wk: list(wv) for wk, wv in v.items()} for k, v in self.wrappers.items()}
+                p.callbacks = {k: {ck: list(cv) for ck, cv in v.items()} for k, v in self.callbacks.items()}
+                p.object_patches = dict(self.object_patches)
+                return p
+
+            def get_model_object(self, name):
+                return getattr(self.model, name)
+
+            def add_wrapper_with_key(self, kind, key, fn):
+                self.wrappers.setdefault(kind, {}).setdefault(key, []).append(fn)
+
+            def add_callback_with_key(self, kind, key, fn):
+                self.callbacks.setdefault(kind, {}).setdefault(key, []).append(fn)
+
+            def add_object_patch(self, key, fn):
+                self.object_patches[key] = fn
+
+        def _run_patched(patcher, x_lat, ctx):
+            # Install object patches onto the dummy DM layers for execution
+            dm = patcher.model.diffusion_model
+            orig_fwds = {}
+            for k, fn in patcher.object_patches.items():
+                parts = k.split(".")
+                if parts[0] == "diffusion_model" and parts[1] == "layers":
+                    idx = int(parts[2])
+                    orig_fwds[idx] = dm.layers[idx].forward
+                    dm.layers[idx].forward = fn
+            try:
+                def _exec_dm(x_in, t_in, **kw):
+                    return dm.forward(x_in, t_in, **kw)
+
+                dm_wrap = _exec_dm
+                for wlist in reversed(list(patcher.wrappers.get(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, {}).values())):
+                    for w in reversed(wlist):
+                        dm_wrap = lambda x_i, t_i, _w=w, _n=dm_wrap, **kw: _w(_n, x_i, t_i, **kw)
+
+                def _exec_apply(x_in, t_in, c_concat=None, c_crossattn=None, control=None, transformer_options=None, **kw):
+                    return dm_wrap(x_in, t_in, context=c_crossattn, transformer_options=transformer_options)
+
+                ap_wrap = _exec_apply
+                for wlist in reversed(list(patcher.wrappers.get(comfy.patcher_extension.WrappersMP.APPLY_MODEL, {}).values())):
+                    for w in reversed(wlist):
+                        ap_wrap = lambda x_i, t_i, cc=None, ca=None, ctrl=None, to=None, _w=w, _n=ap_wrap, **kw: _w(_n, x_i, t_i, cc, ca, ctrl, to, **kw)
+
+                return ap_wrap(x_lat, torch.tensor([0.5], device=x_lat.device), None, ctx, None, {})
+            finally:
+                for idx, orig in orig_fwds.items():
+                    dm.layers[idx].forward = orig
+
+        torch.manual_seed(42)
+        m_mask = torch.zeros((1, 4, 4))
+        m_mask[:, :2, :2] = 1.0
+        reg_cond = [[torch.randn((1, 3, 32)), {"mask": m_mask}]]
+        neg_cond = [[torch.randn((1, 3, 32)), {}]]
+        x_lat = torch.randn((1, 32, 4, 4))
+        ctx = torch.randn((1, 6, 32))
+
+        # Order A: RegionalXAttn -> NAG (shared DM weights)
+        base_p = _MossPatcher()
+        m1, = AutoRoundRegionalXAttn().apply(base_p, reg_cond, strength=1.0, start_percent=0.0, end_percent=1.0, global_suppress=1.0)
+        m1, = AutoRoundNAG().apply(m1, neg_cond, nag_scale=3.0, nag_tau=2.5, nag_alpha=0.25, start_percent=0.0, end_percent=1.0)
+        self.assertTrue(any("diffusion_model.layers" in k for k in m1.object_patches))
+        out1 = _run_patched(m1, x_lat, ctx)
+        self.assertEqual(tuple(out1.shape), (1, 32, 4, 4))
+        self.assertTrue(torch.isfinite(out1).all())
+
+        # Order B: NAG -> RegionalXAttn (same DM weights -> identical output)
+        m2, = AutoRoundNAG().apply(base_p.clone(), neg_cond, nag_scale=3.0, nag_tau=2.5, nag_alpha=0.25, start_percent=0.0, end_percent=1.0)
+        m2, = AutoRoundRegionalXAttn().apply(m2, reg_cond, strength=1.0, start_percent=0.0, end_percent=1.0, global_suppress=1.0)
+        self.assertTrue(any("diffusion_model.layers" in k for k in m2.object_patches))
+        out2 = _run_patched(m2, x_lat, ctx)
+        self.assertEqual(tuple(out2.shape), (1, 32, 4, 4))
+        self.assertTrue(torch.allclose(out1, out2, atol=1e-4, rtol=1e-4))
+
+        # RegionalXAttn-only on CUDA (verifies fixed moss_fused_res_norm_ffn_up_gate path)
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            base_p.model.diffusion_model.to(dev)
+            m3, = AutoRoundRegionalXAttn().apply(base_p.clone(), reg_cond, strength=1.0, start_percent=0.0, end_percent=1.0, global_suppress=1.0)
+            out3 = _run_patched(m3, x_lat.to(dev), ctx.to(dev))
+            self.assertEqual(tuple(out3.shape), (1, 32, 4, 4))
+            self.assertTrue(torch.isfinite(out3).all())
+
+    def test_spatial_cache_priority_mask_anchor_stride_and_anima_slicing(self):
+        sc_common = importlib.import_module(f"{_PKG_NAME}.spatial_cache.common")
+        new_branch_state = sc_common.new_branch_state
+        prepare_spatial_priority_mask = sc_common.prepare_spatial_priority_mask
+        select_active_tokens = sc_common.select_active_tokens
+
+        bstate = new_branch_state()
+        bstate["prev_h"] = torch.zeros((1, 16 * 16, 8))
+        bstate["step_idx"] = 2
+
+        # Priority mask covers top-left 4x4 block (16 tokens)
+        pm_raw = torch.zeros((1, 32, 32))
+        pm_raw[:, :8, :8] = 1.0
+        pm = prepare_spatial_priority_mask(pm_raw, 16, 16, torch.device("cpu"))
+        self.assertIsNotNone(pm)
+        self.assertEqual(int(pm.sum().item()), 16)
+
+        select_active_tokens(
+            bstate,
+            torch.zeros((1, 16 * 16, 8)),
+            16,
+            16,
+            threshold=0.85,
+            min_ratio=0.125,
+            max_ratio=0.5,
+            warmup_steps=2,
+            final_step_full=False,
+            priority_mask=pm,
+            anchor_stride=4,
+        )
+        active = set(bstate["active_idx"].tolist())
+        # Every priority mask token must be active
+        for idx in torch.nonzero(pm, as_tuple=False).squeeze(-1).tolist():
+            self.assertIn(idx, active)
+        # Rotating anchor_stride=4 at step=2 -> (r%4==2 and c%4==2) must also be active
+        for r in range(2, 16, 4):
+            for c in range(2, 16, 4):
+                self.assertIn(r * 16 + c, active)
+
+        # RegionalXAttn active -> inactive transition must flush delta_cache and force full refresh
+        bstate2 = new_branch_state()
+        bstate2["prev_h"] = torch.zeros((1, 16 * 16, 8))
+        bstate2["step_idx"] = 2
+        bstate2["delta_cache"][0] = torch.ones((1, 16 * 16, 8))
+        select_active_tokens(
+            bstate2, torch.zeros((1, 16 * 16, 8)), 16, 16,
+            threshold=0.85, min_ratio=0.25, max_ratio=0.75, warmup_steps=2, final_step_full=False,
+            cur_regional_active=True,
+        )
+        self.assertIsNotNone(bstate2["active_idx"])
+        bstate2["step_idx"] = 3
+        select_active_tokens(
+            bstate2, torch.zeros((1, 16 * 16, 8)), 16, 16,
+            threshold=0.85, min_ratio=0.25, max_ratio=0.75, warmup_steps=2, final_step_full=False,
+            cur_regional_active=False,
+        )
+        self.assertIsNone(bstate2["active_idx"])
+        self.assertEqual(len(bstate2["delta_cache"]), 0)
+
+    def test_w4a16_m1_direct_gemv_and_qwen35_triton_kernels(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA/ROCm required")
+        dev = torch.device("cuda")
+        torch.manual_seed(11)
+
+        # 1. W4A16 M=1 direct GEMV (N=4096 -> split_k == 1)
+        w4 = w4_mod.TritonW4A16Linear(in_features=512, out_features=4096, group_size=128, bias=True).to(dev)
+        w4.qweight.random_(-(2**31), 2**31 - 1)
+        w4.qzeros.fill_(0x77777777)
+        w4.scales.copy_(torch.randn_like(w4.scales) * 0.02)
+        w4.bias.normal_(0.0, 0.01)
+
+        x = torch.randn((1, 512), device=dev, dtype=torch.bfloat16) * 0.5
+        got = w4(x)
+        ref = torch.nn.functional.linear(x, w4.dequantize_weight().to(dev), w4.bias)
+        self.assertEqual(tuple(got.shape), (1, 4096))
+        self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.999)
+
+        # 2. Qwen3.5 triton_rms_norm_gated & triton_swiglu
+        q35_triton = importlib.import_module(f"{_PKG_NAME}.backends.qwen35_triton")
+        triton_rms_norm_gated = q35_triton.triton_rms_norm_gated
+        triton_swiglu = q35_triton.triton_swiglu
+
+        hs = torch.randn((2, 16, 128), device=dev, dtype=torch.bfloat16) * 0.4
+        gate = torch.randn((2, 16, 128), device=dev, dtype=torch.bfloat16) * 0.4
+        weight = torch.randn((128,), device=dev, dtype=torch.bfloat16) * 0.5 + 1.0
+        got_ng = triton_rms_norm_gated(hs, gate, weight, eps=1e-6)
+        x_f = hs.float()
+        x_n = (weight * (x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16))
+        ref_ng = (x_n * F.silu(gate.float())).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(got_ng, ref_ng, rtol=1e-2, atol=1e-2))
+
+        up = torch.randn((2, 16, 128), device=dev, dtype=torch.bfloat16) * 0.4
+        got_sw = triton_swiglu(gate, up)
+        ref_sw = (F.silu(gate.float()) * up.float()).to(torch.bfloat16)
+        self.assertTrue(torch.allclose(got_sw, ref_sw, rtol=1e-2, atol=1e-2))
+
+    def test_streaming_loader_mixed_w4_w8_llm_compressor(self):
+        import tempfile
+        from safetensors.torch import save_file
+
+        class _DummyMixedNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w4_lin = torch.nn.Linear(64, 64, bias=True)
+                self.w8_lin = torch.nn.Linear(64, 64, bias=True)
+                self.norm = torch.nn.LayerNorm(64)
+
+        net = _DummyMixedNet()
+        # W4A16 tensors
+        qw = torch.randint(-(2**31), 2**31 - 1, (8, 64), dtype=torch.int32)
+        sc4 = torch.rand((1, 64), dtype=torch.bfloat16) * 0.05
+        qz = torch.full((1, 64 // 8), 0x77777777, dtype=torch.int32)
+        b4 = torch.randn(64, dtype=torch.bfloat16) * 0.01
+        # W8A8 llm_compressor tensors: (out, 1) weight_scale + zero weight_zero_point
+        w8 = torch.randint(-127, 127, (64, 64), dtype=torch.int8)
+        sc8 = torch.rand((64, 1), dtype=torch.float32) * 0.02 + 0.001
+        zp8 = torch.zeros((64, 1), dtype=torch.int8)
+        b8 = torch.randn(64, dtype=torch.bfloat16) * 0.01
+
+        sd = {
+            "model.diffusion_model.w4_lin.qweight": qw,
+            "model.diffusion_model.w4_lin.scales": sc4,
+            "model.diffusion_model.w4_lin.qzeros": qz,
+            "model.diffusion_model.w4_lin.bias": b4,
+            "model.diffusion_model.w8_lin.weight": w8,
+            "model.diffusion_model.w8_lin.weight_scale": sc8,
+            "model.diffusion_model.w8_lin.weight_zero_point": zp8,
+            "model.diffusion_model.w8_lin.bias": b8,
+            "model.diffusion_model.norm.weight": torch.ones(64, dtype=torch.bfloat16),
+            "model.diffusion_model.norm.bias": torch.zeros(64, dtype=torch.bfloat16),
+        }
+
+        class _FakeCfg:
+            def set_inference_dtype(self, *_args):
+                pass
+
+            def get_model(self, *_args):
+                m = SimpleNamespace(
+                    diffusion_model=_DummyMixedNet(),
+                    register_state_dict_post_hook=lambda _fn: None,
+                    eval=lambda: None,
+                )
+                return m
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = os.path.join(tmp, "mixed.safetensors")
+            save_file(sd, fpath)
+            with mock.patch("comfy.model_detection.model_config_from_unet", return_value=_FakeCfg()):
+                base_m = loader_mod.load_autoround_base_model(fpath, "mixed.safetensors")
+            dm = base_m.diffusion_model
+            self.assertIsInstance(dm.w4_lin, patcher_mod.AutoRoundLinear)
+            self.assertIsInstance(dm.w4_lin.qlinear, w4_mod.TritonW4A16Linear)
+            self.assertIsInstance(dm.w8_lin, patcher_mod.AutoRoundLinear)
+            self.assertIsInstance(dm.w8_lin.qlinear, w8_mod.HipW8A8Linear)
+            self.assertEqual(tuple(dm.w8_lin.qlinear.weight_scale.shape), (64,))
+
+    def test_multi_lora_stacked_r48_int8_down_parity(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA/ROCm required")
+        dev = torch.device("cuda")
+        torch.manual_seed(19)
+        K, N, M = 128, 128, 2048
+
+        ql = w8_mod.HipW8A8Linear(K, N, bias=False).to(dev)
+        ql.weight.random_(-127, 127)
+        ql.weight_scale.copy_(torch.rand_like(ql.weight_scale) * 0.02 + 0.001)
+        ar = patcher_mod.AutoRoundLinear(ql).to(dev)
+        # Stack 3 rank-16 LoRAs (total R = 48 <= 64)
+        for _ in range(3):
+            up = torch.randn((N, 16), device=dev, dtype=torch.bfloat16) * 0.02
+            down = torch.randn((16, K), device=dev, dtype=torch.bfloat16) * 0.02
+            ar.patches.append((up, down, 16.0, 0.8))
+        ar.merge_patches(device=dev)
+
+        x = torch.randn((M, K), device=dev, dtype=torch.bfloat16) * 0.4
+        got = ar(x)
+        w_eff = ql.dequantize_weight().to(dev).float()
+        for up, down, alpha, st in ar.patches:
+            w_eff = w_eff + (up.float() @ down.float()) * (alpha / 16.0 * st)
+        ref = torch.nn.functional.linear(x.float(), w_eff).to(torch.bfloat16)
+        self.assertGreater(F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item(), 0.998)
 
 
 if __name__ == "__main__":
