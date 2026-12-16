@@ -57,6 +57,12 @@ try:
 except Exception:
     pass
 
+try:
+    from .backends.rocm_compat import install_rocm_compat_hooks
+    install_rocm_compat_hooks()
+except Exception:
+    pass
+
 class AutoRoundDiTLoader:
     DESCRIPTION = "Loads AutoRound/GPTQ W4A16 or W8A8 diffusion transformer checkpoints with Triton/HIP kernels and LoRA/DoRA patching."
 
